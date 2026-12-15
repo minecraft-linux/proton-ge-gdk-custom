@@ -1,0 +1,1285 @@
+diff --git a/dlls/advapi32/cred.c b/dlls/advapi32/cred.c
+index dd8d7cec7cf..5bad7de1a4c 100644
+--- a/dlls/advapi32/cred.c
++++ b/dlls/advapi32/cred.c
+@@ -454,6 +454,9 @@ static BOOL registry_credential_matches_filter(HKEY hkeyCred, LPCWSTR filter)
+     DWORD type;
+     DWORD count;
+     LPCWSTR p;
++    int filter_len;
++    int target_len;
++    int compare_result;
+ 
+     if (!filter) return TRUE;
+ 
+@@ -477,9 +480,14 @@ static BOOL registry_credential_matches_filter(HKEY hkeyCred, LPCWSTR filter)
+           debugstr_w(target_name));
+ 
+     p = wcschr(filter, '*');
+-    ret = CompareStringW(GetThreadLocale(), NORM_IGNORECASE, filter,
+-                         (p && !p[1] ? p - filter : -1), target_name,
+-                         (p && !p[1] ? p - filter : -1)) == CSTR_EQUAL;
++    filter_len = (p && !p[1]) ? (int)(p - filter) : -1;
++    target_len = lstrlenW(target_name);
++    compare_result = CompareStringW(GetThreadLocale(), NORM_IGNORECASE, filter,
++                                    filter_len, target_name, filter_len);
++    TRACE("filter raw=%s target raw=%s prefix_len=%d target_len=%d compare_result=%d last_error=%lu\n",
++          debugstr_w(filter), debugstr_w(target_name), filter_len, target_len,
++          compare_result, GetLastError());
++    ret = compare_result == CSTR_EQUAL;
+ 
+     free(target_name);
+     return ret;
+@@ -513,6 +521,8 @@ static DWORD registry_enumerate_credentials(HKEY hkeyMgr, LPCWSTR filter,
+             RegCloseKey(hkeyCred);
+             continue;
+         }
++        TRACE("matched credential target_name = %s count_before=%lu len_before=%lu buffer=%p\n",
++              debugstr_w(target_name), *count, *len, buffer);
+         if (buffer)
+         {
+             *len = sizeof(CREDENTIALW);
+@@ -523,10 +533,14 @@ static DWORD registry_enumerate_credentials(HKEY hkeyMgr, LPCWSTR filter,
+         ret = registry_read_credential(hkeyCred, buffer ? credentials[*count] : NULL,
+                                        key_data, buffer ? *buffer + sizeof(CREDENTIALW) : NULL,
+                                        len);
++        TRACE("registry_read_credential target_name = %s ret=%lu count_before_increment=%lu len_after=%lu buffer=%p\n",
++              debugstr_w(target_name), ret, *count, *len, buffer);
+         RegCloseKey(hkeyCred);
+         if (ret != ERROR_SUCCESS) break;
+         if (buffer) *buffer += *len;
+         (*count)++;
++        TRACE("count incremented target_name = %s count_after=%lu buffer=%p\n",
++              debugstr_w(target_name), *count, buffer);
+     }
+     return ret;
+ }
+@@ -1056,10 +1070,14 @@ BOOL WINAPI CredEnumerateW(LPCWSTR Filter, DWORD Flags, DWORD *Count, PCREDENTIA
+     len = 0;
+     ret = registry_enumerate_credentials(hkeyMgr, Filter, target_name, target_name_len,
+                                          key_data, NULL, NULL, &len, Count);
++    TRACE("CredEnumerateW first registry pass filter=%s ret=%lu count=%lu len=%lu\n",
++          debugstr_w(Filter), ret, *Count, len);
+     if (ret == ERROR_SUCCESS)
+     {
+         ret = host_enumerate_credentials(Filter, NULL, NULL, &len, Count);
+-        if (ret == ERROR_NOT_SUPPORTED) ret = ERROR_SUCCESS;
++        if (ret == ERROR_NOT_SUPPORTED || (ret == ERROR_NOT_FOUND && *Count > 0)) ret = ERROR_SUCCESS;
++        TRACE("CredEnumerateW first host pass filter=%s ret=%lu count=%lu len=%lu\n",
++              debugstr_w(Filter), ret, *Count, len);
+     }
+     if (ret == ERROR_SUCCESS && *Count == 0)
+         ret = ERROR_NOT_FOUND;
+@@ -1082,10 +1100,14 @@ BOOL WINAPI CredEnumerateW(LPCWSTR Filter, DWORD Flags, DWORD *Count, PCREDENTIA
+             *Count = 0;
+             ret = registry_enumerate_credentials(hkeyMgr, Filter, target_name, target_name_len, key_data,
+                                                  *Credentials, &buffer, &len, Count);
++            TRACE("CredEnumerateW second registry pass filter=%s ret=%lu count=%lu len=%lu buffer=%p\n",
++                  debugstr_w(Filter), ret, *Count, len, buffer);
+             if (ret == ERROR_SUCCESS)
+             {
+                 ret = host_enumerate_credentials(Filter, *Credentials, buffer, &len, Count);
+-                if (ret == ERROR_NOT_SUPPORTED) ret = ERROR_SUCCESS;
++                if (ret == ERROR_NOT_SUPPORTED || (ret == ERROR_NOT_FOUND && *Count > 0)) ret = ERROR_SUCCESS;
++                TRACE("CredEnumerateW second host pass filter=%s ret=%lu count=%lu len=%lu buffer=%p\n",
++                      debugstr_w(Filter), ret, *Count, len, buffer);
+             }
+         }
+         else ret = ERROR_OUTOFMEMORY;
+@@ -1096,9 +1118,13 @@ BOOL WINAPI CredEnumerateW(LPCWSTR Filter, DWORD Flags, DWORD *Count, PCREDENTIA
+ 
+     if (ret != ERROR_SUCCESS)
+     {
++        TRACE("CredEnumerateW final failure filter=%s ret=%lu count=%lu len=%lu\n",
++              debugstr_w(Filter), ret, *Count, len);
+         SetLastError(ret);
+         return FALSE;
+     }
++    TRACE("CredEnumerateW final success filter=%s count=%lu len=%lu\n",
++          debugstr_w(Filter), *Count, len);
+     return TRUE;
+ }
+ 
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 3f546b4f2ed..52c2c3f8baf 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -1812,6 +1812,71 @@ static NTSTATUS fd_set_file_info( int fd, HANDLE handle, UINT attr, BOOL force_s
+     return STATUS_SUCCESS;
+ }
+ 
++/***********************************************************************
++ *           get_mapped_exe_file
++ */
++static int get_mapped_exe_file( const char* name, size_t name_len )
++{
++    const char *value;
++    const char *entry, *sep, *end;
++    size_t unix_name_len;
++    char *unix_name;
++    int found_fd = -1;
++    fprintf(stderr, "get_mapped_exe_file %s\n", name);
++    if (name_len < 4 || strcasecmp( name + name_len - 4, ".exe" )) return found_fd;
++    value = getenv( "WINE_EXE_FILE_MAP" );
++    fprintf(stderr, "has WINE_EXE_FILE_MAP %s\n", (!value || !*value) ? "NO" : "YES");
++    if (!value || !*value) return found_fd;
++    unix_name = realpath( name, NULL );
++    if (!unix_name) return found_fd;
++    unix_name_len = strlen( unix_name );
++
++    for (entry = value; *entry; entry = *end ? end + 1 : end)
++    {
++        size_t len;
++        int fd = 0;
++        const char *p;
++
++        end = strchr( entry, '|' );
++        if (!end) end = entry + strlen( entry );
++        if (end == entry) continue;
++
++        sep = strchr( entry, ':' );
++        if (!sep || sep >= end) continue;
++
++        for (p = entry; p < sep; p++)
++        {
++            if (*p < '0' || *p > '9')
++            {
++                fd = -1;
++                break;
++            }
++            fd = fd * 10 + (*p - '0');
++        }
++        if (fd < 0 || sep == entry || sep + 1 == end) continue;
++        len = end - sep - 1;
++        if (len != unix_name_len || strncmp( sep + 1, unix_name, len )) continue;
++        struct stat st;
++        fprintf(stderr, "get_mapped_exe_file %s (found %d, valid %d)\n", name, fd, (fstat( fd, &st ) >= 0 && st.st_size > 0  ? 1 : 0));
++        
++        found_fd = fd;
++        break;
++    }
++    free( unix_name );
++    return found_fd;
++}
++
++/***********************************************************************
++ *           stat_mapped_exe_file
++ */
++static void stat_mapped_exe_file( const char* name, size_t name_len, struct stat *st )
++{
++    int fd = get_mapped_exe_file( name, name_len );
++    if (fd != -1)
++    {
++        fstat( fd, st );
++    }
++}
+ 
+ /* get the stat info and file attributes for a file (by name) */
+ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG *reparse_tag )
+@@ -1872,6 +1937,7 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG
+         if (real_path && is_wine_path( real_path )) hide_wine_file_readonly( st, attr );
+         free( real_path );
+     }
++    stat_mapped_exe_file( path, len, st );
+ 
+     attr_len = xattr_get( path, XATTR_REPARSE, buffer, sizeof(buffer) );
+     if (attr_len >= 0 && attr_len >= sizeof(ULONG))
+diff --git a/dlls/propsys/propsys_main.c b/dlls/propsys/propsys_main.c
+index 011c05eca96..b8e800fbbc4 100644
+--- a/dlls/propsys/propsys_main.c
++++ b/dlls/propsys/propsys_main.c
+@@ -855,6 +855,8 @@ static struct system_property_description system_properties[] =
+     {L"System.Devices.Aep.DeviceAddress", &PKEY_Devices_Aep_DeviceAddress, VT_LPWSTR},
+     {L"System.Devices.AepContainer.IsPaired", &PKEY_Devices_AepContainer_IsPaired, VT_BOOL},
+     {L"System.Devices.AepService.ProtocolId", &PKEY_Devices_AepService_ProtocolId, VT_CLSID},
++    {L"System.Devices.ModelName", &PKEY_Devices_ModelName, VT_LPWSTR},
++    {L"System.Devices.Manufacturer", &PKEY_Devices_Manufacturer, VT_LPWSTR},
+ };
+ 
+ static HRESULT propdesc_from_system_property( const struct system_property_description *desc, IPropertyDescription **out )
+diff --git a/dlls/twinapi.appcore/Makefile.in b/dlls/twinapi.appcore/Makefile.in
+index a68379ff96b..16551714934 100644
+--- a/dlls/twinapi.appcore/Makefile.in
++++ b/dlls/twinapi.appcore/Makefile.in
+@@ -8,4 +8,5 @@ SOURCES = \
+ 	application_view.c \
+ 	classes.idl \
+ 	client_device_information.c \
++	data_transfer.c \
+ 	main.c
+diff --git a/dlls/twinapi.appcore/classes.idl b/dlls/twinapi.appcore/classes.idl
+index 3ad10afa227..dbfb6ca3051 100644
+--- a/dlls/twinapi.appcore/classes.idl
++++ b/dlls/twinapi.appcore/classes.idl
+@@ -31,6 +31,7 @@ import "windows.security.exchangeactivesyncprovisioning.idl";
+ import "windows.system.profile.idl";
+ import "windows.system.userprofile.idl";
+ import "windows.ui.viewmanagement.idl";
++import "windows.applicationmodel.datatransfer.idl";
+ 
+ namespace Windows.Security.ExchangeActiveSyncProvisioning {
+     runtimeclass EasClientDeviceInformation;
+@@ -44,3 +45,7 @@ namespace Windows.System.UserProfile {
+ namespace Windows.UI.ViewManagement {
+     runtimeclass ApplicationView;
+ }
++
++namespace Windows.ApplicationModel.DataTransfer {
++    runtimeclass DataTransferManager;
++}
+\ No newline at end of file
+diff --git a/dlls/twinapi.appcore/main.c b/dlls/twinapi.appcore/main.c
+index eab55d33e1a..d536506e101 100644
+--- a/dlls/twinapi.appcore/main.c
++++ b/dlls/twinapi.appcore/main.c
+@@ -77,6 +77,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+         IActivationFactory_QueryInterface( advertising_manager_factory, &IID_IActivationFactory, (void **)factory );
+     else if (!wcscmp( buffer, RuntimeClass_Windows_UI_ViewManagement_ApplicationView ))
+         IActivationFactory_QueryInterface( application_view_factory, &IID_IActivationFactory, (void **)factory );
++    else if (!wcscmp( buffer, RuntimeClass_Windows_ApplicationModel_DataTransfer_DataTransferManager ))
++        IActivationFactory_QueryInterface( data_transfer_manager_statics_factory, &IID_IActivationFactory, (void **)factory );
+ 
+     if (*factory) return S_OK;
+     return CLASS_E_CLASSNOTAVAILABLE;
+diff --git a/dlls/twinapi.appcore/private.h b/dlls/twinapi.appcore/private.h
+index bb62d7f6332..a4b721ef06d 100644
+--- a/dlls/twinapi.appcore/private.h
++++ b/dlls/twinapi.appcore/private.h
+@@ -26,6 +26,7 @@
+ #include "winstring.h"
+ #include "appnotify.h"
+ #include "activation.h"
++#include "shlobj.h"
+ 
+ #define WIDL_using_Windows_Foundation
+ #define WIDL_using_Windows_Foundation_Collections
+@@ -38,6 +39,8 @@
+ #include "windows.system.userprofile.h"
+ #define WIDL_using_Windows_UI_ViewManagement
+ #include "windows.ui.viewmanagement.h"
++#define WIDL_using_Windows_ApplicationModel_DataTransfer
++#include "windows.applicationmodel.datatransfer.h"
+ 
+ #include "wine/debug.h"
+ 
+@@ -45,6 +48,7 @@ extern IActivationFactory *application_view_factory;
+ extern IActivationFactory *client_device_information_factory;
+ extern IActivationFactory *analytics_info_factory;
+ extern IActivationFactory *advertising_manager_factory;
++extern IActivationFactory *data_transfer_manager_statics_factory;
+ 
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+     static inline impl_type *impl_from( iface_type *iface )                                        \
+diff --git a/dlls/windows.devices.enumeration/information.c b/dlls/windows.devices.enumeration/information.c
+index 0620975e4cb..5b41c44c6f1 100644
+--- a/dlls/windows.devices.enumeration/information.c
++++ b/dlls/windows.devices.enumeration/information.c
+@@ -353,3 +353,15 @@ HRESULT device_information_create( const DEV_OBJECT *obj, IDeviceInformation **i
+     TRACE( "created DeviceInformation %p\n", impl );
+     return S_OK;
+ }
++
++HRESULT async( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
++{
++    HRESULT hr;
++
++    TRACE( "invoker %p, param %p, result %p\n", invoker, param, result );
++
++    result->vt = VT_UNKNOWN;
++    result->punkVal = (IUnknown *)param;
++
++    return S_OK;
++}
+\ No newline at end of file
+diff --git a/dlls/windows.devices.enumeration/main.c b/dlls/windows.devices.enumeration/main.c
+index 081260da759..7062e29091b 100644
+--- a/dlls/windows.devices.enumeration/main.c
++++ b/dlls/windows.devices.enumeration/main.c
+@@ -32,6 +32,8 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(enumeration);
+ 
++DEFINE_ASYNC_COMPLETED_HANDLER( async_iinspectable_handler, IAsyncOperationCompletedHandler_IInspectable, IAsyncOperation_IInspectable )
++
+ struct devquery_params
+ {
+     IUnknown IUnknown_iface;
+@@ -891,9 +893,52 @@ static HRESULT WINAPI device_statics2_CreateFromIdAsync( IDeviceInformationStati
+                                                          IIterable_HSTRING *additional_properties, DeviceInformationKind kind,
+                                                          IAsyncOperation_DeviceInformation **async_operation )
+ {
+-    FIXME( "iface %p, device_id %s, additional_properties %p, kind %u, async_operation %p stub!\n",
+-            iface, debugstr_hstring( device_id ), additional_properties, kind, async_operation );
+-    return E_NOTIMPL;
++    const DEVPROPCOMPKEY device_iface_default_props[] = {
++        { DEVPKEY_DeviceInterface_Enabled, DEVPROP_STORE_SYSTEM, NULL },
++        { DEVPKEY_Device_InstanceId, DEVPROP_STORE_SYSTEM, NULL },
++    };
++    DEVPROPCOMPKEY *prop_keys = NULL;
++    struct aqs_expr *expr = NULL;
++    ULONG prop_keys_len = 0;
++    IUnknown *params;
++    HSTRING filter;
++    HRESULT hr;
++    DWORD asyncRes;
++
++    IAsyncOperation_IInspectable *op = NULL;
++    IVectorView_DeviceInformation *vec = NULL;
++    IDeviceInformation *dev = NULL;
++
++    WindowsCreateString( L"", wcslen( L""), &filter );
++
++    TRACE( "iface %p, device_id %s, additional_properties %p, kind %d, async_operation %p\n", iface, debugstr_hstring(device_id), additional_properties, kind, async_operation );
++
++    if (FAILED(hr = devpropcompkeys_init( &prop_keys, &prop_keys_len, device_iface_default_props, ARRAY_SIZE( device_iface_default_props ) ))) goto failed;
++    if (additional_properties && FAILED(hr = devpropcompkeys_append_names( &prop_keys, &prop_keys_len, additional_properties ))) goto failed;
++    if (FAILED(hr = aqs_parse_query(WindowsGetStringRawBuffer( filter, NULL ), &expr, NULL ))) goto failed;
++    if (FAILED(hr = devquery_params_create( 8, expr, prop_keys, prop_keys_len, &params ))) goto failed;
++
++    hr = async_operation_inspectable_create( &IID_IAsyncOperation_DeviceInformationCollection, (IUnknown *)iface, params, find_all_async, &op );
++    IUnknown_Release( params );
++
++    asyncRes = await_IAsyncOperation_IInspectable( op, INFINITE );
++    if ( asyncRes )
++        return E_UNEXPECTED;
++
++    hr = IAsyncOperation_IInspectable_GetResults( op, (IInspectable **)&vec );
++    if (FAILED(hr)) return hr;
++
++    hr = IVectorView_DeviceInformation_GetAt( vec, 0, &dev );
++    if (FAILED(hr)) return hr;
++
++    hr = async_operation_inspectable_create( &IID_IAsyncOperation_DeviceInformation, (IUnknown *)iface, (IUnknown *)dev, async, (IAsyncOperation_IInspectable **)async_operation );
++
++    return hr;
++
++failed:
++    free( prop_keys );
++    free_aqs_expr( expr );
++    return hr;
+ }
+ 
+ static HRESULT WINAPI device_statics2_FindAllAsync( IDeviceInformationStatics2 *iface, HSTRING filter,
+diff --git a/dlls/windows.devices.enumeration/private.h b/dlls/windows.devices.enumeration/private.h
+index 033e866b506..ca2c1c30d0a 100644
+--- a/dlls/windows.devices.enumeration/private.h
++++ b/dlls/windows.devices.enumeration/private.h
+@@ -67,6 +67,7 @@ extern HRESULT async_action_create( IUnknown *invoker, async_operation_callback
+ 
+ extern HRESULT vector_create( const struct vector_iids *iids, void **out );
+ extern HRESULT device_information_create( const DEV_OBJECT *obj, IDeviceInformation **info );
++extern HRESULT async( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async );
+ 
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+     static inline impl_type *impl_from( iface_type *iface )                                        \
+@@ -108,4 +109,85 @@ extern HRESULT device_information_create( const DEV_OBJECT *obj, IDeviceInformat
+ #define DEFINE_IINSPECTABLE_OUTER( pfx, iface_type, impl_type, outer_iface )                       \
+     DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from_##iface_type, iface_type##_iface, impl->outer_iface )
+ 
++#define DEFINE_ASYNC_COMPLETED_HANDLER( name, iface_type, async_type )                              \
++    struct name                                                                                     \
++    {                                                                                               \
++        iface_type iface_type##_iface;                                                              \
++        LONG refcount;                                                                              \
++        BOOL invoked;                                                                               \
++        HANDLE event;                                                                               \
++    };                                                                                              \
++                                                                                                    \
++    static HRESULT WINAPI name##_QueryInterface( iface_type *iface, REFIID iid, void **out )        \
++    {                                                                                               \
++        if (IsEqualGUID( iid, &IID_IUnknown ) || IsEqualGUID( iid, &IID_IAgileObject ) ||           \
++            IsEqualGUID( iid, &IID_##iface_type ))                                                  \
++        {                                                                                           \
++            IUnknown_AddRef( iface );                                                               \
++            *out = iface;                                                                           \
++            return S_OK;                                                                            \
++        }                                                                                           \
++                                                                                                    \
++        *out = NULL;                                                                                \
++        return E_NOINTERFACE;                                                                       \
++    }                                                                                               \
++                                                                                                    \
++    static ULONG WINAPI name##_AddRef( iface_type *iface )                                          \
++    {                                                                                               \
++        struct name *impl = CONTAINING_RECORD( iface, struct name, iface_type##_iface );            \
++        return InterlockedIncrement( &impl->refcount );                                             \
++    }                                                                                               \
++                                                                                                    \
++    static ULONG WINAPI name##_Release( iface_type *iface )                                         \
++    {                                                                                               \
++        struct name *impl = CONTAINING_RECORD( iface, struct name, iface_type##_iface );            \
++        ULONG ref = InterlockedDecrement( &impl->refcount );                                        \
++        if (!ref) free( impl );                                                                     \
++        return ref;                                                                                 \
++    }                                                                                               \
++                                                                                                    \
++    static HRESULT WINAPI name##_Invoke( iface_type *iface, async_type *async, AsyncStatus status ) \
++    {                                                                                               \
++        struct name *impl = CONTAINING_RECORD( iface, struct name, iface_type##_iface );            \
++        impl->invoked = TRUE;                                                                       \
++        if (impl->event) SetEvent( impl->event );                                                   \
++        return S_OK;                                                                                \
++    }                                                                                               \
++                                                                                                    \
++    static iface_type##Vtbl name##_vtbl =                                                           \
++    {                                                                                               \
++        name##_QueryInterface,                                                                      \
++        name##_AddRef,                                                                              \
++        name##_Release,                                                                             \
++        name##_Invoke,                                                                              \
++    };                                                                                              \
++                                                                                                    \
++    static iface_type *name##_create( HANDLE event )                                                \
++    {                                                                                               \
++        struct name *impl;                                                                          \
++                                                                                                    \
++        if (!(impl = calloc( 1, sizeof(*impl) ))) return NULL;                                      \
++        impl->iface_type##_iface.lpVtbl = &name##_vtbl;                                             \
++        impl->event = event;                                                                        \
++        impl->refcount = 1;                                                                         \
++                                                                                                    \
++        return &impl->iface_type##_iface;                                                           \
++    }                                                                                               \
++                                                                                                    \
++    static DWORD await_##async_type( async_type *async, DWORD timeout )                             \
++    {                                                                                               \
++        iface_type *handler;                                                                        \
++        HANDLE event;                                                                               \
++        DWORD ret;                                                                                  \
++                                                                                                    \
++        event = CreateEventW( NULL, FALSE, FALSE, NULL );                                           \
++        handler = name##_create( event );                                                           \
++        async_type##_put_Completed( async, handler );                                               \
++        ret = WaitForSingleObject( event, timeout );                                                \
++        CloseHandle( event );                                                                       \
++        iface_type##_Release( handler );                                                            \
++                                                                                                    \
++        return ret;                                                                                 \
++    }
++
+ #endif
+diff --git a/dlls/windows.ui.core.textinput/Makefile.in b/dlls/windows.ui.core.textinput/Makefile.in
+index 38d07a5a5c0..4ed9c6100a6 100644
+--- a/dlls/windows.ui.core.textinput/Makefile.in
++++ b/dlls/windows.ui.core.textinput/Makefile.in
+@@ -4,5 +4,8 @@ IMPORTS = combase
+ SOURCES = \
+ 	classes.idl \
+ 	main.c \
++	services.c \
++	inputview.c \
++	weakref.c \
+ 	vector.c \
+-	weakref.c
++	editcontext.c
+diff --git a/dlls/windows.ui.core.textinput/classes.idl b/dlls/windows.ui.core.textinput/classes.idl
+index 71c1bf98634..720eaafa8a7 100644
+--- a/dlls/windows.ui.core.textinput/classes.idl
++++ b/dlls/windows.ui.core.textinput/classes.idl
+@@ -1,7 +1,7 @@
+ /*
+  * Runtime Classes for windows.ui.core.textinput.dll
+  *
+- * Copyright 2025 Zhiyi Zhang for CodeWeavers
++ * Written by Weather
+  *
+  * This library is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU Lesser General Public
+@@ -21,8 +21,19 @@
+ #pragma makedep register
+ #pragma winrt ns_prefix
+ 
++import "inspectable.idl";
++import "asyncinfo.idl";
++import "eventtoken.idl";
++import "windows.foundation.idl";
++import "windowscontracts.idl";
++import "windows.system.idl";
++import "windows.ui.text.core.idl";
+ import "windows.ui.viewmanagement.core.idl";
+ 
+ namespace Windows.UI.ViewManagement.Core {
+     runtimeclass CoreInputView;
+ }
++
++namespace Windows.UI.Text.Core {
++    runtimeclass CoreTextServicesManager;
++}
+diff --git a/dlls/windows.ui.core.textinput/main.c b/dlls/windows.ui.core.textinput/main.c
+index 25110e09be9..44aaa8b87e9 100644
+--- a/dlls/windows.ui.core.textinput/main.c
++++ b/dlls/windows.ui.core.textinput/main.c
+@@ -1,6 +1,6 @@
+-/* WinRT Windows.UI.ViewManagement.Core.CoreInputView Implementation
++/* WinRT Windows.UI.Core.TextInput Implementation
+  *
+- * Copyright 2025 Zhiyi Zhang for CodeWeavers
++ * Written by Weather
+  *
+  * This library is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU Lesser General Public
+@@ -19,481 +19,29 @@
+ 
+ #include "initguid.h"
+ #include "private.h"
+-#include "weakref.h"
+ 
+-WINE_DEFAULT_DEBUG_CHANNEL(coreinputview);
++WINE_DEFAULT_DEBUG_CHANNEL(textinput);
+ 
+-struct core_input_view
++HRESULT WINAPI DllGetClassObject( REFCLSID clsid, REFIID riid, void **out )
+ {
+-    ICoreInputView ICoreInputView_iface;
+-    ICoreInputView2 ICoreInputView2_iface;
+-    ICoreInputView3 ICoreInputView3_iface;
+-    ICoreInputView4 ICoreInputView4_iface;
+-    struct weak_reference_source weak_reference_source;
+-};
+-
+-static inline struct core_input_view *impl_from_ICoreInputView(ICoreInputView *iface)
+-{
+-    return CONTAINING_RECORD(iface, struct core_input_view, ICoreInputView_iface);
+-}
+-
+-static HRESULT WINAPI core_input_view_QueryInterface(ICoreInputView *iface, REFIID iid, void **out)
+-{
+-    struct core_input_view *impl = impl_from_ICoreInputView(iface);
+-
+-    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
+-
+-    *out = NULL;
+-
+-    if (IsEqualGUID(iid, &IID_IUnknown)
+-        || IsEqualGUID(iid, &IID_IInspectable)
+-        || IsEqualGUID(iid, &IID_IAgileObject)
+-        || IsEqualGUID(iid, &IID_ICoreInputView))
+-    {
+-        *out = &impl->ICoreInputView_iface;
+-    }
+-    else if (IsEqualGUID(iid, &IID_ICoreInputView2))
+-    {
+-        *out = &impl->ICoreInputView2_iface;
+-    }
+-    else if (IsEqualGUID(iid, &IID_ICoreInputView3))
+-    {
+-        *out = &impl->ICoreInputView3_iface;
+-    }
+-    else if (IsEqualGUID(iid, &IID_ICoreInputView4))
+-    {
+-        *out = &impl->ICoreInputView4_iface;
+-    }
+-    else if (IsEqualGUID(iid, &IID_IWeakReferenceSource))
+-    {
+-        *out = &impl->weak_reference_source.IWeakReferenceSource_iface;
+-    }
+-
+-    if (*out)
+-    {
+-        IUnknown_AddRef((IUnknown *)*out);
+-        return S_OK;
+-    }
+-
+-    FIXME("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
+-    return E_NOINTERFACE;
+-}
+-
+-static ULONG WINAPI core_input_view_AddRef(ICoreInputView *iface)
+-{
+-    struct core_input_view *impl = impl_from_ICoreInputView(iface);
+-    ULONG ref = weak_reference_strong_add_ref(&impl->weak_reference_source);
+-    TRACE("iface %p, ref %lu.\n", iface, ref);
+-    return ref;
+-}
+-
+-static ULONG WINAPI core_input_view_Release(ICoreInputView *iface)
+-{
+-    struct core_input_view *impl = impl_from_ICoreInputView(iface);
+-    ULONG ref = weak_reference_strong_release(&impl->weak_reference_source);
+-
+-    TRACE("iface %p, ref %lu.\n", iface, ref);
+-
+-    if (!ref)
+-        free(impl);
+-    return ref;
+-}
+-
+-static HRESULT WINAPI core_input_view_GetIids(ICoreInputView *iface, ULONG *iid_count, IID **iids)
+-{
+-    FIXME("iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids);
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI core_input_view_GetRuntimeClassName(ICoreInputView *iface, HSTRING *class_name)
+-{
+-    FIXME("iface %p, class_name %p stub!\n", iface, class_name);
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI core_input_view_GetTrustLevel(ICoreInputView *iface, TrustLevel *trust_level)
+-{
+-    FIXME("iface %p, trust_level %p stub!\n", iface, trust_level);
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI core_input_view_add_OcclusionsChanged(ICoreInputView *iface,
+-                                                            ITypedEventHandler_CoreInputView_CoreInputViewOcclusionsChangedEventArgs *handler,
+-                                                            EventRegistrationToken *token)
+-{
+-    FIXME("iface %p, handler %p, token %p stub!\n", iface, handler, token);
+-    token->value = 0xdeadbeef;
+-    return S_OK;
+-}
+-
+-static HRESULT WINAPI core_input_view_remove_OcclusionsChanged(ICoreInputView *iface,
+-                                                               EventRegistrationToken token)
+-{
+-    FIXME("iface %p, token %I64x stub!\n", iface, token.value);
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI core_input_view_GetCoreInputViewOcclusions(ICoreInputView *iface,
+-                                                                 IVectorView_CoreInputViewOcclusion **result)
+-{
+-    static const struct vector_iids iids =
+-    {
+-        .vector = &IID_IVector_CoreInputViewOcclusion,
+-        .view = &IID_IVectorView_CoreInputViewOcclusion,
+-        .iterable = &IID_IIterable_CoreInputViewOcclusion,
+-        .iterator = &IID_IIterator_CoreInputViewOcclusion,
+-    };
+-    IVector_CoreInputViewOcclusion *vector;
+-    HRESULT hr;
+-
+-    FIXME("iface %p, result %p stub!\n", iface, result);
+-
+-    if (SUCCEEDED(hr = vector_create(&iids, (void **)&vector)))
+-    {
+-        hr = IVector_CoreInputViewOcclusion_GetView(vector, result);
+-        IVector_CoreInputViewOcclusion_Release(vector);
+-    }
+-
+-    return hr;
+-}
+-
+-static HRESULT WINAPI core_input_view_TryShowPrimaryView(ICoreInputView *iface, boolean *result)
+-{
+-    FIXME("iface %p, boolean %p stub!\n", iface, result);
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI core_input_view_TryHidePrimaryView(ICoreInputView *iface, boolean *result)
+-{
+-    FIXME("iface %p, boolean %p stub!\n", iface, result);
+-    return E_NOTIMPL;
+-}
+-
+-static const struct ICoreInputViewVtbl core_input_view_vtbl =
+-{
+-    core_input_view_QueryInterface,
+-    core_input_view_AddRef,
+-    core_input_view_Release,
+-    /* IInspectable methods */
+-    core_input_view_GetIids,
+-    core_input_view_GetRuntimeClassName,
+-    core_input_view_GetTrustLevel,
+-    /* ICoreInputView methods */
+-    core_input_view_add_OcclusionsChanged,
+-    core_input_view_remove_OcclusionsChanged,
+-    core_input_view_GetCoreInputViewOcclusions,
+-    core_input_view_TryShowPrimaryView,
+-    core_input_view_TryHidePrimaryView,
+-};
+-
+-DEFINE_IINSPECTABLE(core_input_view2, ICoreInputView2, struct core_input_view, ICoreInputView_iface)
+-
+-static HRESULT WINAPI core_input_view2_add_XYFocusTransferringFromPrimaryView(ICoreInputView2 *iface,
+-                                                                              ITypedEventHandler_CoreInputView_CoreInputViewTransferringXYFocusEventArgs *handler,
+-                                                                              EventRegistrationToken *token)
+-{
+-    FIXME("iface %p, handler %p, token %p stub!\n", iface, handler, token);
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI core_input_view2_remove_XYFocusTransferringFromPrimaryView(ICoreInputView2 *iface,
+-                                                                                 EventRegistrationToken token)
+-{
+-    FIXME("iface %p, token %I64x stub!\n", iface, token.value);
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI core_input_view2_add_XYFocusTransferredToPrimaryView(ICoreInputView2 *iface,
+-                                                                           ITypedEventHandler_CoreInputView_IInspectable *handler,
+-                                                                           EventRegistrationToken *token)
+-{
+-    FIXME("iface %p, handler %p, token %p stub!\n", iface, handler, token);
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI core_input_view2_remove_XYFocusTransferredToPrimaryView(ICoreInputView2 *iface,
+-                                                                              EventRegistrationToken token)
+-{
+-    FIXME("iface %p, token %I64x stub!\n", iface, token.value);
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI core_input_view2_TryTransferXYFocusToPrimaryView(ICoreInputView2 *iface,
+-                                                                       Rect origin,
+-                                                                       CoreInputViewXYFocusTransferDirection direction,
+-                                                                       boolean *result)
+-{
+-    FIXME("iface %p, origin (%f,%f %fx%f), direction %d, result %p stub!\n", iface, origin.X,
+-          origin.Y, origin.Width, origin.Height, direction, result);
+-    return E_NOTIMPL;
+-}
+-
+-static const struct ICoreInputView2Vtbl core_input_view2_vtbl =
+-{
+-    core_input_view2_QueryInterface,
+-    core_input_view2_AddRef,
+-    core_input_view2_Release,
+-    /* IInspectable methods */
+-    core_input_view2_GetIids,
+-    core_input_view2_GetRuntimeClassName,
+-    core_input_view2_GetTrustLevel,
+-    /* ICoreInputView2 methods */
+-    core_input_view2_add_XYFocusTransferringFromPrimaryView,
+-    core_input_view2_remove_XYFocusTransferringFromPrimaryView,
+-    core_input_view2_add_XYFocusTransferredToPrimaryView,
+-    core_input_view2_remove_XYFocusTransferredToPrimaryView,
+-    core_input_view2_TryTransferXYFocusToPrimaryView,
+-};
+-
+-DEFINE_IINSPECTABLE(core_input_view3, ICoreInputView3, struct core_input_view, ICoreInputView_iface)
+-
+-static HRESULT WINAPI core_input_view3_TryShow(ICoreInputView3 *iface, boolean *result)
+-{
+-    FIXME("iface %p, result %p stub!\n", iface, result);
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI core_input_view3_TryShowWithKind(ICoreInputView3 *iface,
+-                                                       CoreInputViewKind type,
+-                                                       boolean *result)
+-{
+-    FIXME("iface %p, type %d, result %p stub!\n", iface, type, result);
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI core_input_view3_TryHide(ICoreInputView3 *iface, boolean *result)
+-{
+-    FIXME("iface %p, result %p stub!\n", iface, result);
+-    return E_NOTIMPL;
+-}
+-
+-static const struct ICoreInputView3Vtbl core_input_view3_vtbl =
+-{
+-    core_input_view3_QueryInterface,
+-    core_input_view3_AddRef,
+-    core_input_view3_Release,
+-    /* IInspectable methods */
+-    core_input_view3_GetIids,
+-    core_input_view3_GetRuntimeClassName,
+-    core_input_view3_GetTrustLevel,
+-    /* ICoreInputView3 methods */
+-    core_input_view3_TryShow,
+-    core_input_view3_TryShowWithKind,
+-    core_input_view3_TryHide,
+-};
+-
+-DEFINE_IINSPECTABLE(core_input_view4, ICoreInputView4, struct core_input_view, ICoreInputView_iface)
+-
+-static HRESULT WINAPI core_input_view4_add_PrimaryViewShowing(ICoreInputView4 *iface,
+-                                                              ITypedEventHandler_CoreInputView_CoreInputViewShowingEventArgs *handler,
+-                                                              EventRegistrationToken *token)
+-{
+-    FIXME("iface %p, handler %p, token %p stub!\n", iface, handler, token);
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI core_input_view4_remove_PrimaryViewShowing(ICoreInputView4 *iface,
+-                                                                 EventRegistrationToken token)
+-{
+-    FIXME("iface %p, token %I64x stub!\n", iface, token.value);
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI core_input_view4_add_PrimaryViewHiding(ICoreInputView4 *iface,
+-                                                             ITypedEventHandler_CoreInputView_CoreInputViewHidingEventArgs *handler,
+-                                                             EventRegistrationToken *token)
+-{
+-    FIXME("iface %p, handler %p, token %p stub!\n", iface, handler, token);
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI core_input_view4_remove_PrimaryViewHiding(ICoreInputView4 *iface,
+-                                                                EventRegistrationToken token)
+-{
+-    FIXME("iface %p, token %I64x stub!\n", iface, token.value);
+-    return E_NOTIMPL;
+-}
+-
+-static const struct ICoreInputView4Vtbl core_input_view4_vtbl =
+-{
+-    core_input_view4_QueryInterface,
+-    core_input_view4_AddRef,
+-    core_input_view4_Release,
+-    /* IInspectable methods */
+-    core_input_view4_GetIids,
+-    core_input_view4_GetRuntimeClassName,
+-    core_input_view4_GetTrustLevel,
+-    /* ICoreInputView4 methods */
+-    core_input_view4_add_PrimaryViewShowing,
+-    core_input_view4_remove_PrimaryViewShowing,
+-    core_input_view4_add_PrimaryViewHiding,
+-    core_input_view4_remove_PrimaryViewHiding,
+-};
+-
+-struct core_input_view_statics
+-{
+-    IActivationFactory IActivationFactory_iface;
+-    ICoreInputViewStatics ICoreInputViewStatics_iface;
+-    LONG ref;
+-};
+-
+-static inline struct core_input_view_statics *impl_from_IActivationFactory(IActivationFactory *iface)
+-{
+-    return CONTAINING_RECORD(iface, struct core_input_view_statics, IActivationFactory_iface);
+-}
+-
+-static HRESULT WINAPI factory_QueryInterface(IActivationFactory *iface, REFIID iid, void **out)
+-{
+-    struct core_input_view_statics *impl = impl_from_IActivationFactory(iface);
+-
+-    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
+-
+-    if (IsEqualGUID(iid, &IID_IUnknown)
+-        || IsEqualGUID(iid, &IID_IInspectable)
+-        || IsEqualGUID(iid, &IID_IActivationFactory))
+-    {
+-        *out = &impl->IActivationFactory_iface;
+-        IActivationFactory_AddRef(*out);
+-        return S_OK;
+-    }
+-
+-    if (IsEqualGUID(iid, &IID_ICoreInputViewStatics))
+-    {
+-        *out = &impl->ICoreInputViewStatics_iface;
+-        ICoreInputViewStatics_AddRef(*out);
+-        return S_OK;
+-    }
+-
+-    FIXME("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
+-    *out = NULL;
+-    return E_NOINTERFACE;
+-}
+-
+-static ULONG WINAPI factory_AddRef(IActivationFactory *iface)
+-{
+-    struct core_input_view_statics *impl = impl_from_IActivationFactory(iface);
+-    ULONG ref = InterlockedIncrement(&impl->ref);
+-    TRACE("iface %p, ref %lu.\n", iface, ref);
+-    return ref;
+-}
+-
+-static ULONG WINAPI factory_Release(IActivationFactory *iface)
+-{
+-    struct core_input_view_statics *impl = impl_from_IActivationFactory(iface);
+-    ULONG ref = InterlockedDecrement(&impl->ref);
+-    TRACE("iface %p, ref %lu.\n", iface, ref);
+-    return ref;
+-}
+-
+-static HRESULT WINAPI factory_GetIids(IActivationFactory *iface, ULONG *iid_count, IID **iids)
+-{
+-    FIXME("iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids);
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI factory_GetRuntimeClassName(IActivationFactory *iface, HSTRING *class_name)
+-{
+-    FIXME("iface %p, class_name %p stub!\n", iface, class_name);
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI factory_GetTrustLevel(IActivationFactory *iface, TrustLevel *trust_level)
+-{
+-    FIXME("iface %p, trust_level %p stub!\n", iface, trust_level);
+-    return E_NOTIMPL;
+-}
+-
+-static HRESULT WINAPI factory_ActivateInstance(IActivationFactory *iface, IInspectable **instance)
+-{
+-    FIXME("iface %p, instance %p stub!\n", iface, instance);
+-    return E_NOTIMPL;
+-}
+-
+-static const struct IActivationFactoryVtbl factory_vtbl =
+-{
+-    factory_QueryInterface,
+-    factory_AddRef,
+-    factory_Release,
+-    /* IInspectable methods */
+-    factory_GetIids,
+-    factory_GetRuntimeClassName,
+-    factory_GetTrustLevel,
+-    /* IActivationFactory methods */
+-    factory_ActivateInstance,
+-};
+-
+-DEFINE_IINSPECTABLE(core_input_view_statics, ICoreInputViewStatics, struct core_input_view_statics,
+-                    IActivationFactory_iface)
+-
+-static HRESULT WINAPI core_input_view_statics_GetForCurrentView(ICoreInputViewStatics *iface,
+-                                                                ICoreInputView **result)
+-{
+-    struct core_input_view *view;
+-    HRESULT hr;
+-
+-    FIXME("iface %p, result %p semi-stub.\n", iface, result);
+-
+-    if (!(view = calloc(1, sizeof(*view))))
+-    {
+-        *result = NULL;
+-        return E_OUTOFMEMORY;
+-    }
+-
+-    view->ICoreInputView_iface.lpVtbl = &core_input_view_vtbl;
+-    view->ICoreInputView2_iface.lpVtbl = &core_input_view2_vtbl;
+-    view->ICoreInputView3_iface.lpVtbl = &core_input_view3_vtbl;
+-    view->ICoreInputView4_iface.lpVtbl = &core_input_view4_vtbl;
+-
+-    if (FAILED(hr = weak_reference_source_init(&view->weak_reference_source,
+-                                               (IUnknown *)&view->ICoreInputView_iface)))
+-    {
+-        *result = NULL;
+-        free(view);
+-        return hr;
+-    }
+-
+-    *result = &view->ICoreInputView_iface;
+-    return S_OK;
+-}
+-
+-static const struct ICoreInputViewStaticsVtbl core_input_view_statics_vtbl =
+-{
+-    core_input_view_statics_QueryInterface,
+-    core_input_view_statics_AddRef,
+-    core_input_view_statics_Release,
+-    /* IInspectable methods */
+-    core_input_view_statics_GetIids,
+-    core_input_view_statics_GetRuntimeClassName,
+-    core_input_view_statics_GetTrustLevel,
+-    /* ICoreInputViewStatics methods */
+-    core_input_view_statics_GetForCurrentView,
+-};
+-
+-static struct core_input_view_statics core_input_view_statics =
+-{
+-    {&factory_vtbl},
+-    {&core_input_view_statics_vtbl},
+-    1,
+-};
+-
+-static IActivationFactory *core_input_view_factory = &core_input_view_statics.IActivationFactory_iface;
+-
+-HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void **out)
+-{
+-    FIXME("clsid %s, riid %s, out %p stub!\n", debugstr_guid(clsid), debugstr_guid(riid), out);
++    FIXME( "clsid %s, riid %s, out %p stub!\n", debugstr_guid( clsid ), debugstr_guid( riid ), out );
+     return CLASS_E_CLASSNOTAVAILABLE;
+ }
+ 
+-HRESULT WINAPI DllGetActivationFactory(HSTRING classid, IActivationFactory **factory)
++HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **factory )
+ {
+-    const WCHAR *name = WindowsGetStringRawBuffer(classid, NULL);
++    const WCHAR *buffer = WindowsGetStringRawBuffer( classid, NULL );
+ 
+-    TRACE("classid %s, factory %p.\n", debugstr_hstring(classid), factory);
++    TRACE( "class %s, factory %p.\n", debugstr_hstring( classid ), factory );
+ 
+     *factory = NULL;
+ 
+-    if (!wcscmp(name, RuntimeClass_Windows_UI_ViewManagement_Core_CoreInputView))
++    if (!wcscmp( buffer, RuntimeClass_Windows_UI_Text_Core_CoreTextServicesManager ))
++        IActivationFactory_QueryInterface( core_text_services_manager_factory, &IID_IActivationFactory, (void **)factory );
++
++    if (!wcscmp(buffer, RuntimeClass_Windows_UI_ViewManagement_Core_CoreInputView))
+         IActivationFactory_QueryInterface(core_input_view_factory, &IID_IActivationFactory, (void **)factory);
+ 
+-    return *factory ? S_OK : CLASS_E_CLASSNOTAVAILABLE;
++    if (*factory) return S_OK;
++    return CLASS_E_CLASSNOTAVAILABLE;
+ }
+diff --git a/dlls/windows.ui.core.textinput/private.h b/dlls/windows.ui.core.textinput/private.h
+index 8b9e6419410..d6cbc041b1a 100644
+--- a/dlls/windows.ui.core.textinput/private.h
++++ b/dlls/windows.ui.core.textinput/private.h
+@@ -1,6 +1,6 @@
+-/* WinRT Windows.UI.ViewManagement.Core.CoreInputView Implementation
++/* WinRT Windows.UI.Core.TextInput Implementation
+  *
+- * Copyright 2025 Zhiyi Zhang for CodeWeavers
++ * Written by Weather
+  *
+  * This library is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU Lesser General Public
+@@ -17,21 +17,34 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#ifndef __WINE_WINDOWS_STORAGE_PRIVATE_H
++#define __WINE_WINDOWS_STORAGE_PRIVATE_H
++
+ #include <stdarg.h>
+-#include <stddef.h>
+ 
+ #define COBJMACROS
+ #include "windef.h"
+ #include "winbase.h"
+ #include "winstring.h"
++#include "weakreference.h"
++
+ #include "activation.h"
++
+ #include "wine/debug.h"
+ 
+ #define WIDL_using_Windows_Foundation
+ #define WIDL_using_Windows_Foundation_Collections
++#include "windows.foundation.h"
++#define WIDL_using_Windows_Globalization
++#include "windows.globalization.h"
++#define WIDL_using_Windows_UI_Text_Core
++#include "windows.ui.text.core.h"
+ #define WIDL_using_Windows_UI_ViewManagement_Core
+ #include "windows.ui.viewmanagement.core.h"
+ 
++extern IActivationFactory *core_text_services_manager_factory;
++extern IActivationFactory *core_input_view_factory;
++
+ struct vector_iids
+ {
+     const GUID *vector;
+@@ -41,41 +54,43 @@ struct vector_iids
+ };
+ extern HRESULT vector_create(const struct vector_iids *iids, void **out);
+ 
+-#define DEFINE_IINSPECTABLE_(pfx, iface_type, impl_type, impl_from, iface_mem, expr)        \
+-    static inline impl_type *impl_from(iface_type *iface)                                   \
+-    {                                                                                       \
+-        return CONTAINING_RECORD(iface, impl_type, iface_mem);                              \
+-    }                                                                                       \
+-    static HRESULT WINAPI pfx##_QueryInterface(iface_type *iface, REFIID iid, void **out)   \
+-    {                                                                                       \
+-        impl_type *impl = impl_from(iface);                                                 \
+-        return IInspectable_QueryInterface((IInspectable *)(expr), iid, out);               \
+-    }                                                                                       \
+-    static ULONG WINAPI pfx##_AddRef(iface_type *iface)                                     \
+-    {                                                                                       \
+-        impl_type *impl = impl_from(iface);                                                 \
+-        return IInspectable_AddRef((IInspectable *)(expr));                                 \
+-    }                                                                                       \
+-    static ULONG WINAPI pfx##_Release(iface_type *iface)                                    \
+-    {                                                                                       \
+-        impl_type *impl = impl_from(iface);                                                 \
+-        return IInspectable_Release((IInspectable *)(expr));                                \
+-    }                                                                                       \
+-    static HRESULT WINAPI pfx##_GetIids(iface_type *iface, ULONG *iid_count, IID **iids)    \
+-    {                                                                                       \
+-        impl_type *impl = impl_from(iface);                                                 \
+-        return IInspectable_GetIids((IInspectable *)(expr), iid_count, iids);               \
+-    }                                                                                       \
+-    static HRESULT WINAPI pfx##_GetRuntimeClassName(iface_type *iface, HSTRING *class_name) \
+-    {                                                                                       \
+-        impl_type *impl = impl_from(iface);                                                 \
+-        return IInspectable_GetRuntimeClassName((IInspectable *)(expr), class_name);        \
+-    }                                                                                       \
+-    static HRESULT WINAPI pfx##_GetTrustLevel(iface_type *iface, TrustLevel *trust_level)   \
+-    {                                                                                       \
+-        impl_type *impl = impl_from(iface);                                                 \
+-        return IInspectable_GetTrustLevel((IInspectable *)(expr), trust_level);             \
++
++#define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
++    static inline impl_type *impl_from( iface_type *iface )                                        \
++    {                                                                                              \
++        return CONTAINING_RECORD( iface, impl_type, iface_mem );                                   \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_QueryInterface( iface_type *iface, REFIID iid, void **out )        \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_QueryInterface( (IInspectable *)(expr), iid, out );                    \
++    }                                                                                              \
++    static ULONG WINAPI pfx##_AddRef( iface_type *iface )                                          \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_AddRef( (IInspectable *)(expr) );                                      \
++    }                                                                                              \
++    static ULONG WINAPI pfx##_Release( iface_type *iface )                                         \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_Release( (IInspectable *)(expr) );                                     \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_GetIids( iface_type *iface, ULONG *iid_count, IID **iids )         \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_GetIids( (IInspectable *)(expr), iid_count, iids );                    \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_GetRuntimeClassName( iface_type *iface, HSTRING *class_name )      \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_GetRuntimeClassName( (IInspectable *)(expr), class_name );             \
++    }                                                                                              \
++    static HRESULT WINAPI pfx##_GetTrustLevel( iface_type *iface, TrustLevel *trust_level )        \
++    {                                                                                              \
++        impl_type *impl = impl_from( iface );                                                      \
++        return IInspectable_GetTrustLevel( (IInspectable *)(expr), trust_level );                  \
+     }
++#define DEFINE_IINSPECTABLE( pfx, iface_type, impl_type, base_iface )                              \
++    DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from_##iface_type, iface_type##_iface, &impl->base_iface )
+ 
+-#define DEFINE_IINSPECTABLE(pfx, iface_type, impl_type, base_iface) \
+-    DEFINE_IINSPECTABLE_(pfx, iface_type, impl_type, impl_from_##iface_type, iface_type##_iface, &impl->base_iface)
++#endif
+diff --git a/dlls/windows.ui.core.textinput/weakref.h b/dlls/windows.ui.core.textinput/weakref.h
+index 7d4bc22b087..843bc0faf39 100644
+--- a/dlls/windows.ui.core.textinput/weakref.h
++++ b/dlls/windows.ui.core.textinput/weakref.h
+@@ -20,7 +20,7 @@
+ #ifndef __WINE_WEAKREF_H
+ #define __WINE_WEAKREF_H
+ 
+-#include "weakreference.h"
++#include "private.h"
+ 
+ struct weak_reference_source
+ {
+diff --git a/dlls/windows.ui.core.textinput/windows.ui.core.textinput.spec b/dlls/windows.ui.core.textinput/windows.ui.core.textinput.spec
+index 31a5eafe950..1eef8ba134d 100644
+--- a/dlls/windows.ui.core.textinput/windows.ui.core.textinput.spec
++++ b/dlls/windows.ui.core.textinput/windows.ui.core.textinput.spec
+@@ -1,3 +1,6 @@
+-@ stdcall -private DllGetActivationFactory(ptr ptr)
+ @ stdcall -private DllCanUnloadNow()
++@ stdcall -private DllGetActivationFactory(ptr ptr)
+ @ stdcall -private DllGetClassObject(ptr ptr ptr)
++@ stdcall -private DllMain(long long ptr)
++@ stdcall -private DllRegisterServer()
++@ stdcall -private DllUnregisterServer()
+diff --git a/include/Makefile.in b/include/Makefile.in
+index cec9bca875e..b1074b4ecd1 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -958,6 +958,7 @@ SOURCES = \
+ 	windows.ui.xaml.hosting.desktopwindowxamlsource.idl \
+ 	windows.ui.xaml.idl \
+ 	windows.ui.xaml.interop.idl \
++	windows.ui.text.core.idl \
+ 	windowscontracts.idl \
+ 	windowsx.h \
+ 	wine/afd.h \
+diff --git a/include/shobjidl.idl b/include/shobjidl.idl
+index e62ef6f003d..19ccad048e0 100644
+--- a/include/shobjidl.idl
++++ b/include/shobjidl.idl
+@@ -1876,6 +1876,26 @@ interface IContextMenuCB : IUnknown
+         [in] LPARAM lParam);
+ }
+ 
++/*****************************************************************************
++ * IDataTransferManagerInterop interface
++ */
++[
++   object,
++   uuid(3a3dcd6c-3eab-43dc-bcde-45671ce800c8),
++   pointer_default(unique),
++   local
++]
++interface IDataTransferManagerInterop : IUnknown
++{
++    HRESULT GetForWindow(
++        [in] HWND appWindow,
++        [in] REFIID riid,
++        [out, optional] void **dataTransferManager);
++
++    HRESULT ShowShareUIForWindow(
++        [in] HWND appWindow);
++}
++
+ /*****************************************************************************
+  * IShellExecuteHookA interface
+  */
+diff --git a/server/fd.c b/server/fd.c
+index 4440f7ead83..9c1a1730a85 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -1927,6 +1927,57 @@ void get_nt_name( struct fd *fd, struct unicode_str *name )
+     name->len = fd->nt_namelen;
+ }
+ 
++/***********************************************************************
++ *           get_mapped_exe_file
++ */
++static int get_mapped_exe_file( const char* name, size_t name_len )
++{
++    const char *value;
++    const char *entry, *sep, *end;
++    size_t unix_name_len;
++    const char *unix_name;
++    int found_fd = -1;
++    fprintf(stderr, "get_mapped_exe_file (ws) %s\n", name);
++    if (name_len < 4 || strcasecmp( name + name_len - 4, ".exe" )) return found_fd;
++    value = getenv( "WINE_EXE_FILE_MAP" );
++    fprintf(stderr, "has WINE_EXE_FILE_MAP (ws) %s\n", (!value || !*value) ? "NO" : "YES");
++    if (!value || !*value) return found_fd;
++    unix_name = name;
++    unix_name_len = name_len;
++
++    for (entry = value; *entry; entry = *end ? end + 1 : end)
++    {
++        size_t len;
++        int fd = 0;
++        const char *p;
++
++        end = strchr( entry, '|' );
++        if (!end) end = entry + strlen( entry );
++        if (end == entry) continue;
++
++        sep = strchr( entry, ':' );
++        if (!sep || sep >= end) continue;
++
++        for (p = entry; p < sep; p++)
++        {
++            if (*p < '0' || *p > '9')
++            {
++                fd = -1;
++                break;
++            }
++            fd = fd * 10 + (*p - '0');
++        }
++        if (fd < 0 || sep == entry || sep + 1 == end) continue;
++        len = end - sep - 1;
++        if (len != unix_name_len || strncmp( sep + 1, unix_name, len )) continue;
++        struct stat st;
++        fprintf(stderr, "get_mapped_exe_file (ws) %s (found %d, valid %d)\n", name, fd, (fstat( fd, &st ) >= 0 && st.st_size > 0 ? 1 : 0));
++        found_fd = fd;
++        break;
++    }
++    return found_fd;
++}
++
+ /* open() wrapper that returns a struct fd with no fd user set */
+ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_name,
+                     int flags, mode_t *mode, unsigned int access,
+@@ -2055,6 +2106,11 @@ skip_open_fail:
+             fd->unix_name = realpath( path, NULL );
+             free( path );
+         }
++        int _fd;
++        _fd = get_mapped_exe_file( fd->unix_name, strlen( fd->unix_name ) );
++        if (_fd != -1) {
++            dup2(_fd, fd->unix_fd);
++        }
+ 
+         closed_fd->unix_fd = fd->unix_fd;
+         closed_fd->unix_name = fd->unix_name;

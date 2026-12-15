@@ -1050,6 +1050,9 @@ apply_all_in_dir() {
     echo "WINE: -NTDLL- connect again when an exiting wineserver resets the connection (umu-protonfixes#640: winetricks corefonts failed with \"recvmsg: Connection reset by peer\")"
     apply_patch "../patches/wine-hotfixes/pending/ntdll-connect-again-when-an-exiting-server-resets-the-connection.patch"
 
+    echo "WINE: -GAME FIXES- repair Minecraft / support Xodus memfd v2"
+    apply_patch "../patches/game-patches/minecraft-xodus.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests

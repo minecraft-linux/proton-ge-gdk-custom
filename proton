@@ -47,6 +47,25 @@ import protonfixes
 #and edit it if needed.
 import utilities
 
+import array
+import os
+import socket
+import subprocess
+import tempfile
+
+def parse_wine_exe_map(env_val: str) -> list[tuple[int, str]]:
+    entries = []
+    if not env_val:
+        return entries
+    for entry in env_val.split("|"):
+        if not entry or ":" not in entry:
+            continue
+        fd_str, path = entry.split(":", 1)
+        if fd_str.isdigit() and path:
+            entries.append((int(fd_str), path))
+    return entries
+
+
 # Keep Valve's prefix version so upstream Proton and its prefix migrations
 # understand prefixes we write. The GE build is logged separately (see
 # proton_build_name()); older GE prefixes used "GE-ProtonX-Y" and are still
@@ -3086,7 +3105,11 @@ class Session:
     def run_proc(self, args, local_env=None):
         if local_env is None:
             local_env = self.env
-        return subprocess.call(args, env=local_env, stderr=self.log_file, stdout=self.log_file)
+        # Extract FDs directly from the updated WINE_EXE_FILE_MAP via parse_wine_exe_map
+        fds_to_forward = [
+            fd for fd, _ in parse_wine_exe_map(os.environ.get("WINE_EXE_FILE_MAP", ""))
+        ]
+        return subprocess.call(args, env=local_env, stderr=self.log_file, stdout=self.log_file, pass_fds=fds_to_forward)
 
     def run(self):
         umu_without_steam = "UMU_ID" in os.environ and os.environ.get("UMU_USE_STEAM") != "1"
@@ -3152,7 +3175,52 @@ class Session:
 
         return rc
 
+
+def check_fd_list(fds: list[tuple[int, str]]) -> None:
+    for idx, (fd, label) in enumerate(fds):
+        try:
+            st = os.fstat(fd)
+            print(
+                f"[{idx}] fd={fd} ({label}): OPEN"
+                f" (ino={st.st_ino}, size={st.st_size})"
+            )
+        except OSError as e:
+            if e.errno == errno.EBADF:
+                print(f"[{idx}] fd={fd} ({label}): CLOSED")
+            else:
+                print(f"[{idx}] fd={fd} ({label}): ERROR ({e.strerror})")
+
+def update_wine_exe_map_from_socket() -> str:
+    sock_path = os.environ.pop("SCM_SOCK_PATH", None)
+    env_val = os.environ.get("WINE_EXE_FILE_MAP", "")
+    entries = parse_wine_exe_map(env_val)
+
+    if not sock_path or not entries:
+        return env_val
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client_sock:
+        client_sock.connect(sock_path)
+        _, new_fds, _, _ = socket.recv_fds(client_sock, 16, len(entries))
+
+    if len(new_fds) != len(entries):
+        raise RuntimeError(f"Expected {len(entries)} FDs, got {len(new_fds)}")
+
+    updated_entries = []
+    for new_fd, (_, path) in zip(new_fds, entries):
+        os.set_inheritable(new_fd, True)  # Keep open if receiver spawns Wine
+        updated_entries.append((new_fd, path))
+
+    updated_env_val = "|".join(f"{fd}:{path}" for fd, path in updated_entries)
+    os.environ["WINE_EXE_FILE_MAP"] = updated_env_val
+    return updated_env_val
+
+
 if __name__ == "__main__":
+    new_map = update_wine_exe_map_from_socket()
+    print("Updated WINE_EXE_FILE_MAP:", new_map)
+
+    check_fd_list(parse_wine_exe_map(os.environ.get("WINE_EXE_FILE_MAP", "")))
+
     if "STEAM_COMPAT_DATA_PATH" not in os.environ:
         log("No compat data path?")
         sys.exit(1)
