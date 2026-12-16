@@ -104,7 +104,7 @@ diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
 index 3f546b4f2ed..52c2c3f8baf 100644
 --- a/dlls/ntdll/unix/file.c
 +++ b/dlls/ntdll/unix/file.c
-@@ -1812,6 +1812,71 @@ static NTSTATUS fd_set_file_info( int fd, HANDLE handle, UINT attr, BOOL force_s
+@@ -1812,6 +1812,66 @@ static NTSTATUS fd_set_file_info( int fd, HANDLE handle, UINT attr, BOOL force_s
      return STATUS_SUCCESS;
  }
  
@@ -116,12 +116,10 @@ index 3f546b4f2ed..52c2c3f8baf 100644
 +    const char *value;
 +    const char *entry, *sep, *end;
 +    size_t unix_name_len;
-+    char *unix_name;
++    const char *unix_name;
 +    int found_fd = -1;
-+    fprintf(stderr, "get_mapped_exe_file %s\n", name);
 +    if (name_len < 4 || strcasecmp( name + name_len - 4, ".exe" )) return found_fd;
 +    value = getenv( "WINE_EXE_FILE_MAP" );
-+    fprintf(stderr, "has WINE_EXE_FILE_MAP %s\n", (!value || !*value) ? "NO" : "YES");
 +    if (!value || !*value) return found_fd;
 +    unix_name = realpath( name, NULL );
 +    if (!unix_name) return found_fd;
@@ -152,9 +150,6 @@ index 3f546b4f2ed..52c2c3f8baf 100644
 +        if (fd < 0 || sep == entry || sep + 1 == end) continue;
 +        len = end - sep - 1;
 +        if (len != unix_name_len || strncmp( sep + 1, unix_name, len )) continue;
-+        struct stat st;
-+        fprintf(stderr, "get_mapped_exe_file %s (found %d, valid %d)\n", name, fd, (fstat( fd, &st ) >= 0 && st.st_size > 0  ? 1 : 0));
-+        
 +        found_fd = fd;
 +        break;
 +    }
@@ -1210,16 +1205,13 @@ index e62ef6f003d..19ccad048e0 100644
   * IShellExecuteHookA interface
   */
 diff --git a/server/fd.c b/server/fd.c
-index 4440f7ead83..9c1a1730a85 100644
+index aa71e6dfe2a..45813f9db1c 100644
 --- a/server/fd.c
 +++ b/server/fd.c
-@@ -1927,6 +1927,57 @@ void get_nt_name( struct fd *fd, struct unicode_str *name )
+@@ -1927,6 +1927,58 @@ void get_nt_name( struct fd *fd, struct unicode_str *name )
      name->len = fd->nt_namelen;
  }
  
-+/***********************************************************************
-+ *           get_mapped_exe_file
-+ */
 +static int get_mapped_exe_file( const char* name, size_t name_len )
 +{
 +    const char *value;
@@ -1227,10 +1219,8 @@ index 4440f7ead83..9c1a1730a85 100644
 +    size_t unix_name_len;
 +    const char *unix_name;
 +    int found_fd = -1;
-+    fprintf(stderr, "get_mapped_exe_file (ws) %s\n", name);
 +    if (name_len < 4 || strcasecmp( name + name_len - 4, ".exe" )) return found_fd;
 +    value = getenv( "WINE_EXE_FILE_MAP" );
-+    fprintf(stderr, "has WINE_EXE_FILE_MAP (ws) %s\n", (!value || !*value) ? "NO" : "YES");
 +    if (!value || !*value) return found_fd;
 +    unix_name = name;
 +    unix_name_len = name_len;
@@ -1260,26 +1250,28 @@ index 4440f7ead83..9c1a1730a85 100644
 +        if (fd < 0 || sep == entry || sep + 1 == end) continue;
 +        len = end - sep - 1;
 +        if (len != unix_name_len || strncmp( sep + 1, unix_name, len )) continue;
-+        struct stat st;
-+        fprintf(stderr, "get_mapped_exe_file (ws) %s (found %d, valid %d)\n", name, fd, (fstat( fd, &st ) >= 0 && st.st_size > 0 ? 1 : 0));
 +        found_fd = fd;
 +        break;
 +    }
 +    return found_fd;
 +}
 +
++static int get_mapped_exe_file2( const char* name, size_t name_len, int target_fd )
++{
++    int fd = get_mapped_exe_file( name, name_len );
++    if (fd != -1) {
++        dup2(fd, target_fd);
++    }
++}
++
  /* open() wrapper that returns a struct fd with no fd user set */
  struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_name,
                      int flags, mode_t *mode, unsigned int access,
-@@ -2055,6 +2106,11 @@ skip_open_fail:
+@@ -2031,6 +2107,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
              fd->unix_name = realpath( path, NULL );
              free( path );
          }
-+        int _fd;
-+        _fd = get_mapped_exe_file( fd->unix_name, strlen( fd->unix_name ) );
-+        if (_fd != -1) {
-+            dup2(_fd, fd->unix_fd);
-+        }
++        get_mapped_exe_file2( fd->unix_name, strlen( fd->unix_name ), fd->unix_fd );
  
          closed_fd->unix_fd = fd->unix_fd;
          closed_fd->unix_name = fd->unix_name;
