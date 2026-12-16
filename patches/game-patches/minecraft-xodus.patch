@@ -269,15 +269,13 @@ diff --git a/dlls/windows.devices.enumeration/information.c b/dlls/windows.devic
 index 0620975e4cb..5b41c44c6f1 100644
 --- a/dlls/windows.devices.enumeration/information.c
 +++ b/dlls/windows.devices.enumeration/information.c
-@@ -353,3 +353,15 @@ HRESULT device_information_create( const DEV_OBJECT *obj, IDeviceInformation **i
+@@ -353,3 +353,13 @@ HRESULT device_information_create( const DEV_OBJECT *obj, IDeviceInformation **i
      TRACE( "created DeviceInformation %p\n", impl );
      return S_OK;
  }
 +
 +HRESULT async( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
 +{
-+    HRESULT hr;
-+
 +    TRACE( "invoker %p, param %p, result %p\n", invoker, param, result );
 +
 +    result->vt = VT_UNKNOWN;
