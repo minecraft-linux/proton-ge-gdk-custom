@@ -1283,3 +1283,1005 @@ index 4440f7ead83..9c1a1730a85 100644
  
          closed_fd->unix_fd = fd->unix_fd;
          closed_fd->unix_name = fd->unix_name;
+*iface )
++{
++    return CONTAINING_RECORD( iface, struct data_transfer_manager_statics, IDataTransferManagerInterop_iface );
++}
++
++static HRESULT WINAPI data_transfer_manager_interop_QueryInterface( IDataTransferManagerInterop *iface,
++                                                                REFIID iid, void **out )
++{
++    struct data_transfer_manager_statics *impl = impl_from_IDataTransferManagerInterop( iface );
++
++    TRACE( "iface %p, iid %s, out %p.\n", iface, debugstr_guid( iid ), out );
++
++    if (IsEqualGUID( iid, &IID_IUnknown ) ||
++        IsEqualGUID( iid, &IID_IInspectable ) ||
++        IsEqualGUID( iid, &IID_IDataTransferManagerInterop ))
++    {
++        IDataTransferManagerInterop_AddRef( (*out = &impl->IDataTransferManagerInterop_iface) );
++        return S_OK;
++    }
++
++    FIXME( "%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid( iid ) );
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI data_transfer_manager_interop_AddRef( IDataTransferManagerInterop *iface )
++{
++    struct data_transfer_manager_statics *impl = impl_from_IDataTransferManagerInterop( iface );
++    ULONG ref = InterlockedIncrement( &impl->ref );
++    TRACE( "iface %p increasing refcount to %lu.\n", iface, ref );
++    return ref;
++}
++
++static ULONG WINAPI data_transfer_manager_interop_Release( IDataTransferManagerInterop *iface )
++{
++    struct data_transfer_manager_statics *impl = impl_from_IDataTransferManagerInterop( iface );
++    ULONG ref = InterlockedDecrement( &impl->ref );
++    TRACE( "iface %p decreasing refcount to %lu.\n", iface, ref );
++    if (!ref) free( impl );
++    return ref;
++}
++
++static HRESULT WINAPI data_transfer_manager_interop_GetForWindow( IDataTransferManagerInterop *iface, HWND appWindow, REFIID iid, void **result )
++{
++    FIXME( "iface %p, appWindow %p, iid %s, result %p stub!\n", iface, appWindow, debugstr_guid( iid ), result );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI data_transfer_manager_interop_ShowShareUIForWindow( IDataTransferManagerInterop *iface, HWND appWindow )
++{
++    FIXME( "iface %p, appWindow %p stub!\n", iface, appWindow );
++    return E_NOTIMPL;
++}
++
++static IDataTransferManagerInteropVtbl data_transfer_manager_interop_vtbl =
++{
++    data_transfer_manager_interop_QueryInterface,
++    data_transfer_manager_interop_AddRef,
++    data_transfer_manager_interop_Release,
++    /* IDataTransferManagerInterop methods */
++    data_transfer_manager_interop_GetForWindow,
++    data_transfer_manager_interop_ShowShareUIForWindow
++};
++
++static struct data_transfer_manager_statics data_transfer_manager_statics =
++{
++    {&factory_vtbl},
++    {&data_transfer_manager_statics_vtbl},
++    {&data_transfer_manager_interop_vtbl},
++    0,
++};
++
++IActivationFactory *data_transfer_manager_statics_factory = &data_transfer_manager_statics.IActivationFactory_iface;
+diff --git a/dlls/twinapi.appcore/main.c b/dlls/twinapi.appcore/main.c
+index eab55d33..d536506e 100644
+--- a/dlls/twinapi.appcore/main.c
++++ b/dlls/twinapi.appcore/main.c
+@@ -77,6 +77,8 @@ HRESULT WINAPI DllGetActivationFactory( HSTRING classid, IActivationFactory **fa
+         IActivationFactory_QueryInterface( advertising_manager_factory, &IID_IActivationFactory, (void **)factory );
+     else if (!wcscmp( buffer, RuntimeClass_Windows_UI_ViewManagement_ApplicationView ))
+         IActivationFactory_QueryInterface( application_view_factory, &IID_IActivationFactory, (void **)factory );
++    else if (!wcscmp( buffer, RuntimeClass_Windows_ApplicationModel_DataTransfer_DataTransferManager ))
++        IActivationFactory_QueryInterface( data_transfer_manager_statics_factory, &IID_IActivationFactory, (void **)factory );
+ 
+     if (*factory) return S_OK;
+     return CLASS_E_CLASSNOTAVAILABLE;
+diff --git a/dlls/twinapi.appcore/private.h b/dlls/twinapi.appcore/private.h
+index bb62d7f6..a4b721ef 100644
+--- a/dlls/twinapi.appcore/private.h
++++ b/dlls/twinapi.appcore/private.h
+@@ -26,6 +26,7 @@
+ #include "winstring.h"
+ #include "appnotify.h"
+ #include "activation.h"
++#include "shlobj.h"
+ 
+ #define WIDL_using_Windows_Foundation
+ #define WIDL_using_Windows_Foundation_Collections
+@@ -38,6 +39,8 @@
+ #include "windows.system.userprofile.h"
+ #define WIDL_using_Windows_UI_ViewManagement
+ #include "windows.ui.viewmanagement.h"
++#define WIDL_using_Windows_ApplicationModel_DataTransfer
++#include "windows.applicationmodel.datatransfer.h"
+ 
+ #include "wine/debug.h"
+ 
+@@ -45,6 +48,7 @@ extern IActivationFactory *application_view_factory;
+ extern IActivationFactory *client_device_information_factory;
+ extern IActivationFactory *analytics_info_factory;
+ extern IActivationFactory *advertising_manager_factory;
++extern IActivationFactory *data_transfer_manager_statics_factory;
+ 
+ #define DEFINE_IINSPECTABLE_( pfx, iface_type, impl_type, impl_from, iface_mem, expr )             \
+     static inline impl_type *impl_from( iface_type *iface )                                        \
+diff --git a/dlls/windows.devices.enumeration/information.c b/dlls/windows.devices.enumeration/information.c
+index 0620975e..5b41c44c 100644
+--- a/dlls/windows.devices.enumeration/information.c
++++ b/dlls/windows.devices.enumeration/information.c
+@@ -353,3 +353,15 @@ HRESULT device_information_create( const DEV_OBJECT *obj, IDeviceInformation **i
+     TRACE( "created DeviceInformation %p\n", impl );
+     return S_OK;
+ }
++
++HRESULT async( IUnknown *invoker, IUnknown *param, PROPVARIANT *result, BOOL called_async )
++{
++    HRESULT hr;
++
++    TRACE( "invoker %p, param %p, result %p\n", invoker, param, result );
++
++    result->vt = VT_UNKNOWN;
++    result->punkVal = (IUnknown *)param;
++
++    return S_OK;
++}
+\ No newline at end of file
++static HRESULT WINAPI core_input_view3_TryShow(ICoreInputView3 *iface, boolean *result)
++{
++    FIXME("iface %p, result %p stub!\n", iface, result);
++    return S_OK;
++}
++
++static HRESULT WINAPI core_input_view3_TryShowWithKind(ICoreInputView3 *iface,
++                                                       CoreInputViewKind type,
++                                                       boolean *result)
++{
++    FIXME("iface %p, type %d, result %p stub!\n", iface, type, result);
++    if ( result ) *result = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI core_input_view3_TryHide(ICoreInputView3 *iface, boolean *result)
++{
++    FIXME("iface %p, result %p stub!\n", iface, result);
++    if ( result ) *result = TRUE;
++    return S_OK;
++}
++
++static const struct ICoreInputView3Vtbl core_input_view3_vtbl =
++{
++    core_input_view3_QueryInterface,
++    core_input_view3_AddRef,
++    core_input_view3_Release,
++    /* IInspectable methods */
++    core_input_view3_GetIids,
++    core_input_view3_GetRuntimeClassName,
++    core_input_view3_GetTrustLevel,
++    /* ICoreInputView3 methods */
++    core_input_view3_TryShow,
++    core_input_view3_TryShowWithKind,
++    core_input_view3_TryHide,
++};
++
++DEFINE_IINSPECTABLE(core_input_view4, ICoreInputView4, struct core_input_view, ICoreInputView_iface)
++
++static HRESULT WINAPI core_input_view4_add_PrimaryViewShowing(ICoreInputView4 *iface,
++                                                              ITypedEventHandler_CoreInputView_CoreInputViewShowingEventArgs *handler,
++                                                              EventRegistrationToken *token)
++{
++    FIXME("iface %p, handler %p, token %p stub!\n", iface, handler, token);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI core_input_view4_remove_PrimaryViewShowing(ICoreInputView4 *iface,
++                                                                 EventRegistrationToken token)
++{
++    FIXME("iface %p, token %I64x stub!\n", iface, token.value);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI core_input_view4_add_PrimaryViewHiding(ICoreInputView4 *iface,
++                                                             ITypedEventHandler_CoreInputView_CoreInputViewHidingEventArgs *handler,
++                                                             EventRegistrationToken *token)
++{
++    FIXME("iface %p, handler %p, token %p stub!\n", iface, handler, token);
++    return S_OK;
++}
++
++static HRESULT WINAPI core_input_view4_remove_PrimaryViewHiding(ICoreInputView4 *iface,
++                                                                EventRegistrationToken token)
++{
++    FIXME("iface %p, token %I64x stub!\n", iface, token.value);
++    return E_NOTIMPL;
++}
++
++static const struct ICoreInputView4Vtbl core_input_view4_vtbl =
++{
++    core_input_view4_QueryInterface,
++    core_input_view4_AddRef,
++    core_input_view4_Release,
++    /* IInspectable methods */
++    core_input_view4_GetIids,
++    core_input_view4_GetRuntimeClassName,
++    core_input_view4_GetTrustLevel,
++    /* ICoreInputView4 methods */
++    core_input_view4_add_PrimaryViewShowing,
++    core_input_view4_remove_PrimaryViewShowing,
++    core_input_view4_add_PrimaryViewHiding,
++    core_input_view4_remove_PrimaryViewHiding,
++};
++
++struct core_input_view_statics
++{
++    IActivationFactory IActivationFactory_iface;
++    ICoreInputViewStatics ICoreInputViewStatics_iface;
++    LONG ref;
++};
++
++static inline struct core_input_view_statics *impl_from_IActivationFactory(IActivationFactory *iface)
++{
++    return CONTAINING_RECORD(iface, struct core_input_view_statics, IActivationFactory_iface);
++}
++
++static HRESULT WINAPI factory_QueryInterface(IActivationFactory *iface, REFIID iid, void **out)
++{
++    struct core_input_view_statics *impl = impl_from_IActivationFactory(iface);
++
++    TRACE("iface %p, iid %s, out %p.\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_IUnknown)
++        || IsEqualGUID(iid, &IID_IInspectable)
++        || IsEqualGUID(iid, &IID_IActivationFactory))
++    {
++        *out = &impl->IActivationFactory_iface;
++        IActivationFactory_AddRef(*out);
++        return S_OK;
++    }
++
++    if (IsEqualGUID(iid, &IID_ICoreInputViewStatics))
++    {
++        *out = &impl->ICoreInputViewStatics_iface;
++        ICoreInputViewStatics_AddRef(*out);
++        return S_OK;
++    }
++
++    FIXME("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI factory_AddRef(IActivationFactory *iface)
++{
++    struct core_input_view_statics *impl = impl_from_IActivationFactory(iface);
++    ULONG ref = InterlockedIncrement(&impl->ref);
++    TRACE("iface %p, ref %lu.\n", iface, ref);
++    return ref;
++}
++
++static ULONG WINAPI factory_Release(IActivationFactory *iface)
++{
++    struct core_input_view_statics *impl = impl_from_IActivationFactory(iface);
++    ULONG ref = InterlockedDecrement(&impl->ref);
++    TRACE("iface %p, ref %lu.\n", iface, ref);
++    return ref;
++}
++
++static HRESULT WINAPI factory_GetIids(IActivationFactory *iface, ULONG *iid_count, IID **iids)
++{
++    FIXME("iface %p, iid_count %p, iids %p stub!\n", iface, iid_count, iids);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_GetRuntimeClassName(IActivationFactory *iface, HSTRING *class_name)
++{
++    FIXME("iface %p, class_name %p stub!\n", iface, class_name);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_GetTrustLevel(IActivationFactory *iface, TrustLevel *trust_level)
++{
++    FIXME("iface %p, trust_level %p stub!\n", iface, trust_level);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI factory_ActivateInstance(IActivationFactory *iface, IInspectable **instance)
++{
++    FIXME("iface %p, instance %p stub!\n", iface, instance);
++    return E_NOTIMPL;
++}
++
++static const struct IActivationFactoryVtbl factory_vtbl =
++{
++    factory_QueryInterface,
++    factory_AddRef,
++    factory_Release,
++    /* IInspectable methods */
++    factory_GetIids,
++    factory_GetRuntimeClassName,
++    factory_GetTrustLevel,
++    /* IActivationFactory methods */
++    factory_ActivateInstance,
++};
++
++DEFINE_IINSPECTABLE(core_input_view_statics, ICoreInputViewStatics, struct core_input_view_statics,
++                    IActivationFactory_iface)
++
++static HRESULT WINAPI core_input_view_statics_GetForCurrentView(ICoreInputViewStatics *iface,
++                                                                ICoreInputView **result)
++{
++    struct core_input_view *view;
++    HRESULT hr;
++
++    FIXME("iface %p, result %p semi-stub.\n", iface, result);
++
++    if (!(view = calloc(1, sizeof(*view))))
++    {
++        *result = NULL;
++        return E_OUTOFMEMORY;
++    }
++
++    view->ICoreInputView_iface.lpVtbl = &core_input_view_vtbl;
++    view->ICoreInputView2_iface.lpVtbl = &core_input_view2_vtbl;
++    view->ICoreInputView3_iface.lpVtbl = &core_input_view3_vtbl;
++    view->ICoreInputView4_iface.lpVtbl = &core_input_view4_vtbl;
++
++    if (FAILED(hr = weak_reference_source_init(&view->weak_reference_source,
++                                               (IUnknown *)&view->ICoreInputView_iface)))
++    {
++        *result = NULL;
++        free(view);
++        return hr;
++    }
++
++    *result = &view->ICoreInputView_iface;
++    return S_OK;
++}
++
++static const struct ICoreInputViewStaticsVtbl core_input_view_statics_vtbl =
++{
++    core_input_view_statics_QueryInterface,
++    core_input_view_statics_AddRef,
++    core_input_view_statics_Release,
++    /* IInspectable methods */
++    core_input_view_statics_GetIids,
++    core_input_view_statics_GetRuntimeClassName,
++    core_input_view_statics_GetTrustLevel,
++    /* ICoreInputViewStatics methods */
++    core_input_view_statics_GetForCurrentView,
++};
++
++static struct core_input_view_statics core_input_view_statics =
++{
++    {&factory_vtbl},
++    {&core_input_view_statics_vtbl},
++    1,
++};
++
++IActivationFactory *core_input_view_factory = &core_input_view_statics.IActivationFactory_iface;
++    FIXME( "iface %p, handler %p, cookie %p stub!\n", iface, handler, cookie );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI core_text_services_manager_remove_InputLanguageChanged( ICoreTextServicesManager *iface, EventRegistrationToken cookie )
++{
++    FIXME( "iface %p stub!\n", iface );
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI core_text_services_manager_CreateEditContext( ICoreTextServicesManager *iface, ICoreTextEditContext **value )
++{
++    struct core_text_edit_context *context;
++
++    TRACE( "iface %p out %p created\n", iface, value );
++
++    if (!(context = calloc( 1, sizeof(*context) ))) return E_OUTOFMEMORY;
++
++    context->ICoreTextEditContext_iface.lpVtbl = &core_text_edit_context_vtbl;
++    context->ref = 1;
++
++    *value = &context->ICoreTextEditContext_iface;
++
++    return S_OK;
++}
++
++static const struct ICoreTextServicesManagerVtbl core_text_services_manager_vtbl =
++{
++    core_text_services_manager_QueryInterface,
++    core_text_services_manager_AddRef,
++    core_text_services_manager_Release,
++    /* IInspectable methods */
++    core_text_services_manager_GetIids,
++    core_text_services_manager_GetRuntimeClassName,
++    core_text_services_manager_GetTrustLevel,
++    /* ICoreTextServicesManagerStatics methods */
++    core_text_services_manager_get_InputLanguage,
++    core_text_services_manager_add_InputLanguageChanged,
++    core_text_services_manager_remove_InputLanguageChanged,
++    core_text_services_manager_CreateEditContext
++};
++
++DEFINE_IINSPECTABLE( core_text_services_manager_statics, ICoreTextServicesManagerStatics, struct core_text_services_manager_statics, IActivationFactory_iface )
++
++static HRESULT WINAPI core_text_services_manager_statics_GetForCurrentView( ICoreTextServicesManagerStatics *iface, ICoreTextServicesManager **out )
++{
++    struct core_text_services_manager *manager;
++
++    TRACE( "iface %p out %p\n", iface, out );
++
++    if (!(manager = calloc( 1, sizeof(*manager) ))) return E_OUTOFMEMORY;
++
++    manager->ICoreTextServicesManager_iface.lpVtbl = &core_text_services_manager_vtbl;
++    manager->ref = 1;
++
++    *out = &manager->ICoreTextServicesManager_iface;
++
++    return S_OK;
++}
++
++static const struct ICoreTextServicesManagerStaticsVtbl core_text_services_manager_statics_vtbl =
++{
++    core_text_services_manager_statics_QueryInterface,
++    core_text_services_manager_statics_AddRef,
++    core_text_services_manager_statics_Release,
++    /* IInspectable methods */
++    core_text_services_manager_statics_GetIids,
++    core_text_services_manager_statics_GetRuntimeClassName,
++    core_text_services_manager_statics_GetTrustLevel,
++    /* ICoreTextServicesManagerStatics methods */
++    core_text_services_manager_statics_GetForCurrentView
++};
++
++static struct core_text_services_manager_statics core_text_services_manager_statics =
++{
++    {&factory_vtbl},
++    {&core_text_services_manager_statics_vtbl},
++    0,
++};
++
++IActivationFactory *core_text_services_manager_factory = &core_text_services_manager_statics.IActivationFactory_iface;
+diff --git a/include/windows.ui.text.core.idl b/include/windows.ui.text.core.idl
+new file mode 100644
+index 00000000..e4ac7844
+--- /dev/null
++++ b/include/windows.ui.text.core.idl
+@@ -0,0 +1,546 @@
++/*
++ * Written by Weather
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifdef __WIDL__
++#pragma winrt ns_prefix
++#endif
++
++import "inspectable.idl";
++import "asyncinfo.idl";
++import "eventtoken.idl";
++import "windowscontracts.idl";
++import "windows.foundation.idl";
++import "windows.globalization.idl";
++import "windows.ui.viewmanagement.idl";
++
++namespace Windows.UI.Text.Core
++{
++    typedef enum CoreTextInputScope CoreTextInputScope;
++    typedef enum CoreTextInputPaneDisplayPolicy CoreTextInputPaneDisplayPolicy;
++    typedef enum CoreTextFormatUpdatingResult CoreTextFormatUpdatingResult;
++    typedef enum CoreTextSelectionUpdatingResult CoreTextSelectionUpdatingResult;
++    typedef enum CoreTextTextUpdatingResult CoreTextTextUpdatingResult;
++
++    typedef struct CoreTextRange CoreTextRange;
++
++    interface ICoreTextCompositionCompletedEventArgs;
++    interface ICoreTextCompositionStartedEventArgs;
++    interface ICoreTextEditContext;
++    interface ICoreTextFormatUpdatingEventArgs;
++    interface ICoreTextLayoutBounds;
++    interface ICoreTextLayoutRequest;
++    interface ICoreTextLayoutRequestedEventArgs;
++    interface ICoreTextSelectionRequest;
++    interface ICoreTextSelectionRequestedEventArgs;
++    interface ICoreTextSelectionUpdatingEventArgs;
++    interface ICoreTextTextRequest;
++    interface ICoreTextTextRequestedEventArgs;
++    interface ICoreTextTextUpdatingEventArgs;
++    interface ICoreTextServicesManager;
++    interface ICoreTextServicesManagerStatics;
++
++    runtimeclass CoreTextCompositionCompletedEventArgs;
++    runtimeclass CoreTextCompositionStartedEventArgs;
++    runtimeclass CoreTextEditContext;
++    runtimeclass CoreTextFormatUpdatingEventArgs;
++    runtimeclass CoreTextLayoutBounds;
++    runtimeclass CoreTextLayoutRequest;
++    runtimeclass CoreTextLayoutRequestedEventArgs;
++    runtimeclass CoreTextSelectionRequest;
++    runtimeclass CoreTextSelectionRequestedEventArgs;
++    runtimeclass CoreTextSelectionUpdatingEventArgs;
++    runtimeclass CoreTextServicesManager;
++    runtimeclass CoreTextTextUpdatingEventArgs;
++    runtimeclass CoreTextTextRequestedEventArgs;
++    runtimeclass CoreTextTextRequest;
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum CoreTextInputScope
++    {
++        Default                 = 0,
++        Url                     = 1,
++        FilePath                = 2,
++        FileName                = 3,
++        EmailUserName           = 4,
++        EmailAddress            = 5,
++        UserName                = 6,
++        PersonalFullName        = 7,
++        PersonalNamePrefix      = 8,
++        PersonalGivenName       = 9,
++        PersonalMiddleName      = 10,
++        PersonalSurname         = 11,
++        PersonalNameSuffix      = 12,
++        Address                 = 13,
++        AddressPostalCode       = 14,
++        AddressStreet           = 15,
++        AddressStateOrProvince  = 16,
++        AddressCity             = 17,
++        AddressCountryName      = 18,
++        AddressCountryShortName = 19,
++        CurrencyAmountAndSymbol = 20,
++        CurrencyAmount          = 21,
++        Date                    = 22,
++        DateMonth               = 23,
++        DateDay                 = 24,
++        DateYear                = 25,
++        DateMonthName           = 26,
++        DateDayName             = 27,
++        Number                  = 29,
++        SingleCharacter         = 30,
++        Password                = 31,
++        TelephoneNumber         = 32,
++        TelephoneCountryCode    = 33,
++        TelephoneAreaCode       = 34,
++        TelephoneLocalNumber    = 35,
++        Time                    = 36,
++        TimeHour                = 37,
++        TimeMinuteOrSecond      = 38,
++        NumberFullWidth         = 39,
++        AlphanumericHalfWidth   = 40,
++        AlphanumericFullWidth   = 41,
++        CurrencyChinese         = 42,
++        Bopomofo                = 43,
++        Hiragana                = 44,
++        KatakanaHalfWidth       = 45,
++        KatakanaFullWidth       = 46,
++        Hanja                   = 47,
++        HangulHalfWidth         = 48,
++        HangulFullWidth         = 49,
++        Search                  = 50,
++        Formula                 = 51,
++        SearchIncremental       = 52,
++        ChineseHalfWidth        = 53,
++        ChineseFullWidth        = 54,
++        NativeScript            = 55,
++        Text                    = 57,
++        Chat                    = 58,
++        NameOrPhoneNumber       = 59,
++        EmailUserNameOrAddress  = 60,
++        Private                 = 61,
++        Maps                    = 62,
++        PasswordNumeric         = 63,
++        FormulaNumber           = 67
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum CoreTextInputPaneDisplayPolicy
++    {
++        Automatic = 0,
++        Manual    = 1
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum CoreTextFormatUpdatingResult
++    {
++        Succeeded = 0,
++        Failed    = 1
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum CoreTextSelectionUpdatingResult
++    {
++        Succeeded = 0,
++        Failed    = 1
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    enum CoreTextTextUpdatingResult
++    {
++        Succeeded = 0,
++        Failed    = 1
++    };
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    struct CoreTextRange
++    {
++        INT32 StartCaretPosition;
++        INT32 EndCaretPosition;
++    };
++
++    declare
++    {
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Text.Core.CoreTextServicesManager*, IInspectable*>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Text.Core.CoreTextEditContext*, IInspectable*>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Text.Core.CoreTextEditContext*, Windows.UI.Text.Core.CoreTextLayoutRequestedEventArgs*>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Text.Core.CoreTextEditContext*, Windows.UI.Text.Core.CoreTextSelectionRequestedEventArgs*>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Text.Core.CoreTextEditContext*, Windows.UI.Text.Core.CoreTextTextRequestedEventArgs*>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Text.Core.CoreTextEditContext*, Windows.UI.Text.Core.CoreTextSelectionUpdatingEventArgs*>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Text.Core.CoreTextEditContext*, Windows.UI.Text.Core.CoreTextTextUpdatingEventArgs*>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Text.Core.CoreTextEditContext*, Windows.UI.Text.Core.CoreTextFormatUpdatingEventArgs*>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Text.Core.CoreTextEditContext*, Windows.UI.Text.Core.CoreTextCompositionStartedEventArgs*>;
++        interface Windows.Foundation.TypedEventHandler<Windows.UI.Text.Core.CoreTextEditContext*, Windows.UI.Text.Core.CoreTextCompositionCompletedEventArgs*>;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Text.Core.CoreTextCompositionCompletedEventArgs),
++        uuid(1F34EBB6-B79F-4121-A5E7-FDA9B8616E30)
++    ]
++    interface ICoreTextCompositionCompletedEventArgs : IInspectable
++    {
++        [propget] HRESULT IsCanceled([out] [retval] boolean* value);
++        //[propget] HRESULT CompositionSegments([out] [retval] Windows.Foundation.Collections.IVectorView<Windows.UI.Text.Core.CoreTextCompositionSegment*>** value);
++        HRESULT GetDeferral([out] [retval] Windows.Foundation.Deferral** value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Text.Core.CoreTextCompositionStartedEventArgs),
++        uuid(276B16A9-64E7-4AB0-BC4B-A02D73835BFB)
++    ]
++    interface ICoreTextCompositionStartedEventArgs : IInspectable
++    {
++        [propget] HRESULT IsCanceled([out] [retval] boolean* value);
++        HRESULT GetDeferral([out] [retval] Windows.Foundation.Deferral** value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Text.Core.CoreTextLayoutBounds),
++        uuid(E972C974-4436-4917-80D0-A525E4CA6780)
++    ]
++    interface ICoreTextLayoutBounds : IInspectable
++    {
++        [propget] HRESULT TextBounds([out] [retval] Windows.Foundation.Rect* value);
++        [propput] HRESULT TextBounds([in] Windows.Foundation.Rect value);
++        [propget] HRESULT ControlBounds([out] [retval] Windows.Foundation.Rect* value);
++        [propput] HRESULT ControlBounds([in] Windows.Foundation.Rect value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Text.Core.CoreTextLayoutRequest),
++        uuid(2555A8CC-51FD-4F03-98BF-AC78174D68E0)
++    ]
++    interface ICoreTextLayoutRequest : IInspectable
++    {
++        [propget] HRESULT Range([out] [retval] Windows.UI.Text.Core.CoreTextRange* value);
++        [propget] HRESULT LayoutBounds([out] [retval] Windows.UI.Text.Core.CoreTextLayoutBounds** value);
++        [propget] HRESULT IsCanceled([out] [retval] boolean* value);
++        HRESULT GetDeferral([out] [retval] Windows.Foundation.Deferral** value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Text.Core.CoreTextLayoutRequestedEventArgs),
++        uuid(B1DC6AE0-9A7B-4E9E-A566-4A6B5F8AD676)
++    ]
++    interface ICoreTextLayoutRequestedEventArgs : IInspectable
++    {
++        [propget] HRESULT Request([out] [retval] Windows.UI.Text.Core.CoreTextLayoutRequest** value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Text.Core.CoreTextSelectionRequest),
++        uuid(F0A70403-208B-4301-883C-74CA7485FD8D)
++    ]
++    interface ICoreTextSelectionRequest : IInspectable
++    {
++        [propget] HRESULT Selection([out] [retval] Windows.UI.Text.Core.CoreTextRange* value);
++        [propput] HRESULT Selection([in] Windows.UI.Text.Core.CoreTextRange value);
++        [propget] HRESULT IsCanceled([out] [retval] boolean* value);
++        HRESULT GetDeferral([out] [retval] Windows.Foundation.Deferral** value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Text.Core.CoreTextSelectionRequestedEventArgs),
++        uuid(13C6682B-F614-421A-8F4B-9EC8A5A37FCD)
++    ]
++    interface ICoreTextSelectionRequestedEventArgs : IInspectable
++    {
++        [propget] HRESULT Request([out] [retval] Windows.UI.Text.Core.CoreTextSelectionRequest** value);
++    }
++
++    [contract(Windows.Foundation.UniversalApiContract, 1.0)]
++    [exclusiveto(Windows.UI.Text.Core.CoreTextSelectionUpdatingEventArgs)]
++    [uuid(D445839F-FE7F-4BD5-8A26-0922C1B3E639)]
++    interface ICoreTextSelectionUpdatingEventArgs : IInspectable
++    {
++        [propget] HRESULT Selection([out] [retval] Windows.UI.Text.Core.CoreTextRange* value);
++        [propget] HRESULT Result([out] [retval] Windows.UI.Text.Core.CoreTextSelectionUpdatingResult* value);
++        [propput] HRESULT Result([in] Windows.UI.Text.Core.CoreTextSelectionUpdatingResult value);
++        [propget] HRESULT IsCanceled([out] [retval] boolean* value);
++        HRESULT GetDeferral([out] [retval] Windows.Foundation.Deferral** value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Text.Core.CoreTextTextRequest),
++        uuid(50D950A9-F51E-4CC1-8CA1-E6346D1A61BE)
++    ]
++    interface ICoreTextTextRequest : IInspectable
++    {
++        [propget] HRESULT Range([out] [retval] Windows.UI.Text.Core.CoreTextRange* value);
++        [propget] HRESULT Text([out] [retval] HSTRING* value);
++        [propput] HRESULT Text([in] HSTRING value);
++        [propget] HRESULT IsCanceled([out] [retval] boolean* value);
++        HRESULT GetDeferral([out] [retval] Windows.Foundation.Deferral** value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Text.Core.CoreTextTextRequestedEventArgs),
++        uuid(F096A2D0-41C6-4C02-8B1A-D953B00CABB3)
++    ]
++    interface ICoreTextTextRequestedEventArgs : IInspectable
++    {
++        [propget] HRESULT Request([out] [retval] Windows.UI.Text.Core.CoreTextTextRequest** value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Text.Core.CoreTextTextUpdatingEventArgs),
++        uuid(EEA7918D-CC2B-4F03-8FF6-02FD217DB450)
++    ]
++    interface ICoreTextTextUpdatingEventArgs : IInspectable
++    {
++        [propget] HRESULT Range([out] [retval] Windows.UI.Text.Core.CoreTextRange* value);
++        [propget] HRESULT Text([out] [retval] HSTRING* value);
++        [propget] HRESULT NewSelection([out] [retval] Windows.UI.Text.Core.CoreTextRange* value);
++        [propget] HRESULT InputLanguage([out] [retval] Windows.Globalization.Language** value);
++        [propget] HRESULT Result([out] [retval] Windows.UI.Text.Core.CoreTextTextUpdatingResult* value);
++        [propput] HRESULT Result([in] Windows.UI.Text.Core.CoreTextTextUpdatingResult value);
++        [propget] HRESULT IsCanceled([out] [retval] boolean* value);
++        HRESULT GetDeferral([out] [retval] Windows.Foundation.Deferral** value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Text.Core.CoreTextFormatUpdatingEventArgs),
++        uuid(7310BD33-B4A8-43B1-B37B-0724D4ACA7AB)
++    ]
++    interface ICoreTextFormatUpdatingEventArgs : IInspectable
++    {
++        /*
++        [propget] HRESULT Range([out] [retval] Windows.UI.Text.Core.CoreTextRange* value);
++        [propget] HRESULT TextColor([out] [retval] Windows.Foundation.IReference<Windows.UI.ViewManagement.UIElementType>** value);
++        [propget] HRESULT BackgroundColor([out] [retval] Windows.Foundation.IReference<Windows.UI.ViewManagement.UIElementType>** value);
++        [propget] HRESULT UnderlineColor([out] [retval] Windows.Foundation.IReference<Windows.UI.ViewManagement.UIElementType>** value);
++        [propget] HRESULT UnderlineType([out] [retval] Windows.Foundation.IReference<Windows.UI.Text.UnderlineType>** value);
++        [propget] HRESULT Reason([out] [retval] Windows.UI.Text.Core.CoreTextFormatUpdatingReason* value);
++        [propget] HRESULT Result([out] [retval] Windows.UI.Text.Core.CoreTextFormatUpdatingResult* value);
++        [propput] HRESULT Result([in] Windows.UI.Text.Core.CoreTextFormatUpdatingResult value);
++        [propget] HRESULT IsCanceled([out] [retval] boolean* value);
++        */
++        HRESULT GetDeferral([out] [retval] Windows.Foundation.Deferral** value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Text.Core.CoreTextEditContext),
++        uuid(BF6608AF-4041-47C3-B263-A918EB5EAEF2)
++    ]
++    interface ICoreTextEditContext : IInspectable
++    {
++        [propget] HRESULT Name([out] [retval] HSTRING* value);
++        [propput] HRESULT Name([in] HSTRING value);
++        [propget] HRESULT InputScope([out] [retval] Windows.UI.Text.Core.CoreTextInputScope* value);
++        [propput] HRESULT InputScope([in] Windows.UI.Text.Core.CoreTextInputScope value);
++        [propget] HRESULT IsReadOnly([out] [retval] boolean* value);
++        [propput] HRESULT IsReadOnly([in] boolean value);
++        [propget] HRESULT InputPaneDisplayPolicy([out] [retval] Windows.UI.Text.Core.CoreTextInputPaneDisplayPolicy* value);
++        [propput] HRESULT InputPaneDisplayPolicy([in] Windows.UI.Text.Core.CoreTextInputPaneDisplayPolicy value);
++        [eventadd] HRESULT TextRequested([in] Windows.Foundation.TypedEventHandler<Windows.UI.Text.Core.CoreTextEditContext*, Windows.UI.Text.Core.CoreTextTextRequestedEventArgs*>* handler, [out] [retval] EventRegistrationToken* cookie);
++        [eventremove] HRESULT TextRequested([in] EventRegistrationToken cookie);
++        [eventadd] HRESULT SelectionRequested([in] Windows.Foundation.TypedEventHandler<Windows.UI.Text.Core.CoreTextEditContext*, Windows.UI.Text.Core.CoreTextSelectionRequestedEventArgs*>* handler, [out] [retval] EventRegistrationToken* cookie);
++        [eventremove] HRESULT SelectionRequested([in] EventRegistrationToken cookie);
++        [eventadd] HRESULT LayoutRequested([in] Windows.Foundation.TypedEventHandler<Windows.UI.Text.Core.CoreTextEditContext*, Windows.UI.Text.Core.CoreTextLayoutRequestedEventArgs*>* handler, [out] [retval] EventRegistrationToken* cookie);
++        [eventremove] HRESULT LayoutRequested([in] EventRegistrationToken cookie);
++        [eventadd] HRESULT TextUpdating([in] Windows.Foundation.TypedEventHandler<Windows.UI.Text.Core.CoreTextEditContext*, Windows.UI.Text.Core.CoreTextTextUpdatingEventArgs*>* handler, [out] [retval] EventRegistrationToken* cookie);
++        [eventremove] HRESULT TextUpdating([in] EventRegistrationToken cookie);
++        [eventadd] HRESULT SelectionUpdating([in] Windows.Foundation.TypedEventHandler<Windows.UI.Text.Core.CoreTextEditContext*, Windows.UI.Text.Core.CoreTextSelectionUpdatingEventArgs*>* handler, [out] [retval] EventRegistrationToken* cookie);
++        [eventremove] HRESULT SelectionUpdating([in] EventRegistrationToken cookie);
++        [eventadd] HRESULT FormatUpdating([in] Windows.Foundation.TypedEventHandler<Windows.UI.Text.Core.CoreTextEditContext*, Windows.UI.Text.Core.CoreTextFormatUpdatingEventArgs*>* handler, [out] [retval] EventRegistrationToken* cookie);
++        [eventremove] HRESULT FormatUpdating([in] EventRegistrationToken cookie);
++        [eventadd] HRESULT CompositionStarted([in] Windows.Foundation.TypedEventHandler<Windows.UI.Text.Core.CoreTextEditContext*, Windows.UI.Text.Core.CoreTextCompositionStartedEventArgs*>* handler, [out] [retval] EventRegistrationToken* cookie);
++        [eventremove] HRESULT CompositionStarted([in] EventRegistrationToken cookie);
++        [eventadd] HRESULT CompositionCompleted([in] Windows.Foundation.TypedEventHandler<Windows.UI.Text.Core.CoreTextEditContext*, Windows.UI.Text.Core.CoreTextCompositionCompletedEventArgs*>* handler, [out] [retval] EventRegistrationToken* cookie);
++        [eventremove] HRESULT CompositionCompleted([in] EventRegistrationToken cookie);
++        [eventadd] HRESULT FocusRemoved([in] Windows.Foundation.TypedEventHandler<Windows.UI.Text.Core.CoreTextEditContext*, IInspectable*>* handler, [out] [retval] EventRegistrationToken* cookie);
++        [eventremove] HRESULT FocusRemoved([in] EventRegistrationToken cookie);
++        HRESULT NotifyFocusEnter();
++        HRESULT NotifyFocusLeave();
++        HRESULT NotifyTextChanged([in] Windows.UI.Text.Core.CoreTextRange modifiedRange, [in] INT32 newLength, [in] Windows.UI.Text.Core.CoreTextRange newSelection);
++        HRESULT NotifySelectionChanged([in] Windows.UI.Text.Core.CoreTextRange selection);
++        HRESULT NotifyLayoutChanged();
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Text.Core.CoreTextServicesManager),
++        uuid(C2507D83-6E0A-4A8A-BDF8-1948874854BA)
++    ]
++    interface ICoreTextServicesManager : IInspectable
++    {
++        [propget] HRESULT InputLanguage([out] [retval] Windows.Globalization.Language** value);
++        [eventadd] HRESULT InputLanguageChanged([in] Windows.Foundation.TypedEventHandler<Windows.UI.Text.Core.CoreTextServicesManager*, IInspectable*>* handler, [out] [retval] EventRegistrationToken* cookie);
++        [eventremove] HRESULT InputLanguageChanged([in] EventRegistrationToken cookie);
++        HRESULT CreateEditContext( [out] [retval] Windows.UI.Text.Core.CoreTextEditContext** out );
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        exclusiveto(Windows.UI.Text.Core.CoreTextServicesManager),
++        uuid(1520A388-E2CF-4D65-AEB9-B32D86FE39B9)
++    ]
++    interface ICoreTextServicesManagerStatics : IInspectable
++    {
++        HRESULT GetForCurrentView([out] [retval] Windows.UI.Text.Core.CoreTextServicesManager** value);
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass CoreTextCompositionCompletedEventArgs
++    {
++        [default] interface Windows.UI.Text.Core.ICoreTextCompositionCompletedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass CoreTextCompositionStartedEventArgs
++    {
++        [default] interface Windows.UI.Text.Core.ICoreTextCompositionStartedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass CoreTextEditContext
++    {
++        [default] interface Windows.UI.Text.Core.ICoreTextEditContext;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass CoreTextFormatUpdatingEventArgs
++    {
++        [default] interface Windows.UI.Text.Core.ICoreTextFormatUpdatingEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass CoreTextLayoutBounds
++    {
++        [default] interface Windows.UI.Text.Core.ICoreTextLayoutBounds;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass CoreTextLayoutRequest
++    {
++        [default] interface Windows.UI.Text.Core.ICoreTextLayoutRequest;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass CoreTextLayoutRequestedEventArgs
++    {
++        [default] interface Windows.UI.Text.Core.ICoreTextLayoutRequestedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass CoreTextSelectionRequest
++    {
++        [default] interface Windows.UI.Text.Core.ICoreTextSelectionRequest;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass CoreTextSelectionRequestedEventArgs
++    {
++        [default] interface Windows.UI.Text.Core.ICoreTextSelectionRequestedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass CoreTextSelectionUpdatingEventArgs
++    {
++        [default] interface Windows.UI.Text.Core.ICoreTextSelectionUpdatingEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass CoreTextTextRequestedEventArgs
++    {
++        [default] interface Windows.UI.Text.Core.ICoreTextTextRequestedEventArgs;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile),
++        static(Windows.UI.Text.Core.ICoreTextServicesManagerStatics, Windows.Foundation.UniversalApiContract, 1.0)
++    ]
++    runtimeclass CoreTextServicesManager
++    {
++        [default] interface Windows.UI.Text.Core.ICoreTextServicesManager;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass CoreTextTextRequest
++    {
++        [default] interface Windows.UI.Text.Core.ICoreTextTextRequest;
++    }
++
++    [
++        contract(Windows.Foundation.UniversalApiContract, 1.0),
++        marshaling_behavior(agile)
++    ]
++    runtimeclass CoreTextTextUpdatingEventArgs
++    {
++        [default] interface Windows.UI.Text.Core.ICoreTextTextUpdatingEventArgs;
++    }
++}
+\ No newline at end of file
