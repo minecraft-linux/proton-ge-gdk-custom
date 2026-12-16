@@ -1254,7 +1254,7 @@ index aa71e6dfe2a..45813f9db1c 100644
 +    return found_fd;
 +}
 +
-+static int get_mapped_exe_file2( const char* name, size_t name_len, int target_fd )
++static void get_mapped_exe_file2( const char* name, size_t name_len, int target_fd )
 +{
 +    int fd = get_mapped_exe_file( name, name_len );
 +    if (fd != -1) {
