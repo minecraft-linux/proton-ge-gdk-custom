@@ -41,3 +41,11 @@ jobs:
     with:
       name: ${{ needs.version.outputs.full_desc }}-${{ needs.version.outputs.branch }}
 
+  build-arm64:
+    name: Build arm64
+    needs: version
+    uses: ./.github/workflows/_job_build.yml
+    with:
+      name: ${{ needs.version.outputs.full_desc }}-${{ needs.version.outputs.branch }}-arm64
+      target_arch: arm64
+
