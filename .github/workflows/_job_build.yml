@@ -75,6 +75,11 @@ jobs:
         run: |
           make -j$(nproc) redist
 
+      - name: Show Meson diagnostics
+        if: failure() && inputs.target_arch == 'arm64'
+        run: |
+          find ./build -path '*/meson-logs/meson-log.txt' -type f -print -exec cat {} \;
+
       - name: Save cache
         id: ccache-save
         if: always()
